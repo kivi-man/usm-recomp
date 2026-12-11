@@ -1,0 +1,70 @@
+# build
+/out/
+/build/
+*.zip
+*.pdb
+*.exe
+*.obj
+*.o
+
+# recompiled code, derived from the game
+/generated/
+
+# user's own game files
+/assets/
+
+# runtime files
+settings.toml
+/logs/
+/hdd/
+/CrashDumps/
+
+# editors
+.vs/
+.vscode/
+.idea/
+
+# Local temporary folder
+.local
+
+# Switch build output (holds code derived from the game)
+/build-switch/
+
+# build.sh: the PC tools, its logs
+/build-tools/
+/build-*.log
+
+# build-windows.cmd: the SD card folder it makes (holds the .nro and your game)
+/SD card/
+__pycache__/
+
+# Windows build: run folder (holds the exe and your game)
+/dist/
+/build-win.log
+
+# Android: local SDK path, Gradle and native build outputs
+/android/local.properties
+/android/.gradle/
+/android/app/build/
+/android/app/.cxx/
+/android/build/
+/build-android-*/
+/build-android-*.log
+/dist-android/
+
+# prototype builds and symbols, the user's own downloads
+/protos/
+
+# fonts taken from the game's disc
+/extracted/
+
+# local run folders, backups and old builds (hold the game's files and exes)
+/dist-*/
+/backup_*/
+/build.oldpath/
+*.apk
+*.xbe
+*.iso
+
+# merge leftovers
+*.orig
