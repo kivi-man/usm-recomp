@@ -386,3 +386,19 @@ src/game/debug_hooks.cpp (logging only).
 - The settings menu is written in English; `menu_language = 1` in settings.toml (Language page, "Menu language")
   shows it in Turkish. `T()` in sdk/runtime/app/menu.cpp looks each English string up in its Turkish table and
   `Upper()` uses the Turkish i -> İ only then. A new menu string needs its Turkish entry in that table.
+
+## Crash after the Wolverine cut scene (2026-12-12)
+
+- The same crash three times (2026-12-10, 11, 12; identical registers): Venom chapter, when the V02_WOLVERINE cut
+  scene ends and its actors are destroyed. actor::common_destruct -> mesh_buffers::end_buffering -> nglDestroyMesh
+  (0x002FB130) -> the mesh section destructor 0x003547A0 -> tlMemFree([section+0x44]) with 0x000000FF ->
+  RtlFreeHeap (0x00347A2D) reads guest 0xF4.
+- section+0x44..0x4C is the section's vertex data {data, size, resource}: tlMemAlloc'd by 0x002F0A20, or copied
+  from the shared pool at 0x0051FDC0 when the mesh has flag 0x40000. The crash dumps hold no guest memory, so what
+  wrote 0xFF is not known yet.
+- The first guard (in the section destructor) never fired: the pointer at +0x44 is fine. __builtin_delete
+  (0x00349B89) frees vec_delete([(p & ~3) - 4]), the heap block its operator new left in the word before the object,
+  and that word is 0x000000FF: something writes just before the section's vertex data.
+- src/retail/mesh_free_guard.cpp now hooks __builtin_delete: a nonzero word below 64 KB there is not freed (the object
+  leaks) and "delete ... not freed" logs the 16 words around it. A zero word is left to vec_delete, a no-op as on
+  the console (one comes at boot, 0x83C00000).
