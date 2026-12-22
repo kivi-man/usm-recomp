@@ -68,6 +68,9 @@ python tools/agent.py status | log [N] | stop
 - `menu 1`: the settings menu (F1 / Back+Start / the pause menu's OPTIONS) stays open; `menutab N` shows page N
   (1 Display, 2 Graphics, 3 Audio, 4 Controls, 5 Language, 6 Game); `menurow N` picks its Nth line.
   sdk/runtime/app/menu.cpp. Look at it with `uishot`. `press` commands reach the open menu too (d-pad, a, b, lt, rt).
+- `padart N`: the button pictures of 1 Xbox, 2 PlayStation, 3 keyboard and mouse (0: by the setting and the device
+  in use, Xbox in agent mode). In the game's text (src/retail/button_pictures.cpp, see it with `shot` in the pause
+  menu) and the settings menu (`uishot`).
 - `mmlog 1`: `mm:` lines in out.txt from the mouse in the game's menus: the line or icon walked to, each press and
   why, why a walk ended. `mmdump V` (any new value): the next frame's strings (position on the grid, size, scale,
   colour, text address, font, text) and quads (rect, a hash of what they show) to out.txt. src/retail/menu_mouse.cpp.

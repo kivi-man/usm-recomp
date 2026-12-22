@@ -32,11 +32,24 @@ namespace {
 std::mutex g_lock;
 std::atomic<uint32_t> g_menu_pad[4];
 std::atomic<bool> g_pad_seen{false};
+std::atomic<bool> g_any_input{false};  // before the first press, a controller plugged in counts as the one in use
+std::atomic<Device> g_pad_device{Device::Xbox};  // the kind of the controller used last
 // InjectPress: presses waiting, the one under way first, and when it started (0: not yet)
 std::deque<uint32_t> g_inject;
 std::chrono::steady_clock::time_point g_inject_start{};
 bool g_sdl = false;
 SDL_Gamepad* g_pads[4] = {};
+
+// Switch and other pads count as Xbox ones; a PlayStation pad behind Steam Input or DS4Windows says it is an Xbox
+// one (the settings' button pictures can be set for it)
+Device KindOf(SDL_Gamepad* pad) {
+    switch (SDL_GetRealGamepadType(pad)) {
+        case SDL_GAMEPAD_TYPE_PS3:
+        case SDL_GAMEPAD_TYPE_PS4:
+        case SDL_GAMEPAD_TYPE_PS5: return Device::PlayStation;
+        default: return Device::Xbox;
+    }
+}
 
 void AddPad(SDL_JoystickID id) {
     for (SDL_Gamepad* pad : g_pads)
@@ -46,6 +59,7 @@ void AddPad(SDL_JoystickID id) {
     *slot = SDL_OpenGamepad(id);
     const char* name = *slot ? SDL_GetGamepadName(*slot) : SDL_GetError();
     LOGI("input: controller %d %s: %s", int(slot - g_pads) + 1, *slot ? "plugged in" : "failed to open", name ? name : "");
+    if (*slot && !g_any_input) g_pad_device = KindOf(*slot), g_pad_seen = true;
 }
 
 void RemovePad(SDL_JoystickID id) {
@@ -54,6 +68,7 @@ void RemovePad(SDL_JoystickID id) {
         SDL_CloseGamepad(g_pads[i]);
         g_pads[i] = nullptr;
         LOGI("input: controller %d unplugged", i + 1);
+        if (std::all_of(std::begin(g_pads), std::end(g_pads), [](SDL_Gamepad* p) { return !p; })) g_pad_seen = false;
     }
 }
 
@@ -206,7 +221,8 @@ bool WindowMessage(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t
     if (!g_window || hwnd != g_window) return false;
     switch (msg) {
         case WM_KEYDOWN:
-            g_pad_seen = false;  // the keyboard and mouse again: the menu shows keys
+            g_pad_seen = false;  // the keyboard and mouse again: the pictures show keys
+            g_any_input = true;
             if (g_pointer_shown.exchange(false) && g_pointer_mode) SetCursor(nullptr);  // the keys drive the menu
             return false;
         case WM_MOUSEMOVE: {
@@ -223,6 +239,7 @@ bool WindowMessage(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t
         case WM_RBUTTONDOWN:
         case WM_MOUSEWHEEL:
             g_pad_seen = false;
+            g_any_input = true;
             if (g_pointer_mode && !app::MenuOpen()) {
                 if (msg == WM_LBUTTONDOWN) g_left_downs++;
                 if (msg == WM_RBUTTONDOWN) g_right_downs++;
@@ -308,11 +325,13 @@ void Init() {
 
 Pad Poll(int port) {
     Pad p;
+    Device kind = Device::Xbox;
     {
         std::lock_guard lock(g_lock);
         UpdatePads();
         if (SDL_Gamepad* pad = port >= 0 && port < 4 ? g_pads[port] : nullptr) {
             p.connected = true;
+            kind = KindOf(pad);
             constexpr SDL_GamepadButton kButtons[] = {
                 SDL_GAMEPAD_BUTTON_DPAD_UP,   SDL_GAMEPAD_BUTTON_DPAD_DOWN,  SDL_GAMEPAD_BUTTON_DPAD_LEFT,
                 SDL_GAMEPAD_BUTTON_DPAD_RIGHT, SDL_GAMEPAD_BUTTON_START,     SDL_GAMEPAD_BUTTON_BACK,
@@ -356,7 +375,7 @@ Pad Poll(int port) {
         for (int i = 0; i < 8; i++)
             if (p.analog[i] > 0x40) m |= kMenuA << i;
         g_menu_pad[port & 3] = m;
-        if (m) g_pad_seen = true;
+        if (m) g_pad_device = kind, g_pad_seen = true, g_any_input = true;
         if (m && g_pointer_shown.exchange(false) && g_window) PostMessageW(g_window, kCursorMsg, 0, 0);
     }
     if (port == 0 && KbmOn()) {
@@ -405,6 +424,8 @@ uint32_t MenuButtons() {
 }
 
 bool PadSeen() { return g_pad_seen.load(); }
+
+Device ActiveDevice() { return KbmOn() && !g_pad_seen ? Device::Keyboard : g_pad_device.load(); }
 
 void PressConfirm() { InjectPress(kMenuA); }
 

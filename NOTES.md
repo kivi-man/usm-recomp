@@ -402,3 +402,15 @@ src/game/debug_hooks.cpp (logging only).
 - src/retail/mesh_free_guard.cpp now hooks __builtin_delete: a nonzero word below 64 KB there is not freed (the object
   leaks) and "delete ... not freed" logs the 16 words around it. A zero word is left to vec_delete, a no-op as on
   the console (one comes at boot, 0x83C00000).
+
+## Button pictures by device (2026-12-22)
+- The game writes buttons as characters of its font i_button_icons (cell 29, characters 32..62). A string's node
+  renders at 0x00311400 (nglStringNode vtable 0x004427B8) with the font's nglTexture (+0x24) and texture coordinates
+  (+0x4C). src/retail/button_pictures.cpp points both at an atlas made here (1024x512 A8R8G8B8, three times as fine)
+  for the call and puts them back: no text moves, nothing of the game's is changed.
+- The pictures are drawn from shapes in sdk/runtime/core/button_art.cpp: PlayStation and keyboard/mouse (from the key
+  bindings, redrawn when one changes). The Xbox set is the game's own. White is L1, black R1, as input.cpp maps them.
+- input::ActiveDevice: the device used last (SDL_GetRealGamepadType tells PlayStation pads); before any press, a
+  controller plugged in counts. Setting `button_pictures` (0 automatic, 1 Xbox, 2 PlayStation, 3 keyboard and mouse)
+  is for pads that Steam Input or DS4Windows presents as Xbox ones. Android: the touch controls count as Xbox.
+- Not covered: pictures of a controller that are images, not text (the game's controller page).

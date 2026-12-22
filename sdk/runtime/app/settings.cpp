@@ -142,6 +142,7 @@ void Load() {
     s.mouse_sensitivity = t["mouse_sensitivity"].value_or(s.mouse_sensitivity);
     s.invert_mouse_x = t["invert_mouse_x"].value_or(s.invert_mouse_x);
     s.invert_mouse_y = t["invert_mouse_y"].value_or(s.invert_mouse_y);
+    s.button_pictures = std::min(t["button_pictures"].value_or(s.button_pictures), 3u);
     s.volume = std::min(t["volume"].value_or(s.volume), 100u);
     s.mute_in_background = t["mute_in_background"].value_or(s.mute_in_background);
     s.language = t["language"].value_or(s.language);
@@ -175,6 +176,7 @@ toml::table Table() {
                   {"mouse_sensitivity", int64_t(s.mouse_sensitivity)},
                   {"invert_mouse_x", s.invert_mouse_x},
                   {"invert_mouse_y", s.invert_mouse_y},
+                  {"button_pictures", int64_t(s.button_pictures)},
                   {"volume", int64_t(s.volume)},
                   {"mute_in_background", s.mute_in_background},
                   {"language", int64_t(s.language)},

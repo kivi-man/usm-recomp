@@ -36,6 +36,7 @@
 
 #include "app/app.h"
 #include "core/agent.h"
+#include "core/button_art.h"
 #include "core/input.h"
 #include "core/log.h"
 
@@ -300,6 +301,9 @@ const char* T(const char* en) {
         {"Confirm", "Onayla"},
         {"Page", "Sayfa"},
         {"Close", "Kapat"},
+        {"Button pictures", "Düğme simgeleri"},
+        {"Automatic", "Otomatik"},
+        {"Automatic: those of the device used last. Pick PlayStation if Steam or DS4Windows shows your controller as an Xbox one.", "Otomatik: en son kullanılan cihazınkiler. Steam ya da DS4Windows kolunuzu Xbox kolu gibi gösteriyorsa PlayStation'ı seçin."},
         {"Forward", "İleri"},
         {"Back", "Geri"},
         {"Left", "Sola"},
@@ -424,9 +428,13 @@ void Panel(float x0, float y0, float x1, float y1) {
     g_dl->AddRect(P(x0, y0), P(x1, y1), IM_COL32(40, 40, 60, 255), 0, 0, 1.0f * g_u);
 }
 
+bool PadPictures() { return input::Pictures() != input::Device::Keyboard; }
+
 // a button picture of the game's, or a key cap with its name
 float Button(float x, float ymid, uint32_t picture, const char* key) {
-    if (input::PadSeen() && picture && g_buttons.font) {
+    if (PadPictures() && picture && g_buttons.font) {
+        if (input::Pictures() == input::Device::PlayStation && g_buttons.font->FindGlyphNoFallback(ImWchar(picture + 0x100)))
+            picture += 0x100;  // src/common/menu_skin.cpp puts the PlayStation ones there
         float s = 0.8f;
         char buf[8] = {};
         ImTextCharToUtf8(buf, picture);
@@ -620,6 +628,10 @@ void GameOptionsLine() {
 
 void ControlsPage() {
     Settings& s = Get();
+    Header("Button pictures");
+    Choice("Button pictures", {"Automatic", "Xbox", "PlayStation", "Keyboard and mouse"}, int(std::min<uint32_t>(s.button_pictures, 3)),
+           "Automatic: those of the device used last. Pick PlayStation if Steam or DS4Windows shows your controller as an Xbox one.",
+           [&s](int i) { s.button_pictures = uint32_t(i); });
     Header("Mouse");
     Toggle("Keyboard and mouse", s.keyboard_mouse, "The keyboard and mouse work as controller 1.");
     Slider("Mouse sensitivity", s.mouse_sensitivity, 10, 400, 10, "How fast the mouse turns the camera.");
@@ -927,7 +939,7 @@ void DrawMenu(double fps) {
     // page names
     float tx = x0 + 14;
     const float tab_s = 0.78f, ty0 = y0 + 12, ty1 = y0 + 34;
-    if (input::PadSeen() && g_skin.lt) tx += Button(tx - 4, (ty0 + ty1) * 0.5f, g_skin.lt, "");
+    if (PadPictures() && g_skin.lt) tx += Button(tx - 4, (ty0 + ty1) * 0.5f, g_skin.lt, "");
     for (int i = 0; i < kTabCount; i++) {
         std::string name = Upper(T(kTabNames[i]));
         float w = TextWidth(g_text, tab_s, name) + 22;
@@ -938,7 +950,7 @@ void DrawMenu(double fps) {
         if (hit(tx, ty0, tx + w, ty1) && Clicked(0) && g_capture < 0 && i != g_tab) TurnPage(i - g_tab, fps);
         tx += w + 4;
     }
-    if (input::PadSeen() && g_skin.rt) Button(tx + 2, (ty0 + ty1) * 0.5f, g_skin.rt, "");
+    if (PadPictures() && g_skin.rt) Button(tx + 2, (ty0 + ty1) * 0.5f, g_skin.rt, "");
 
     // rows, scrolled to keep the chosen one in view
     if (g_sel < g_scroll + 1) g_scroll = std::max(0, g_sel - 1);

@@ -36,6 +36,7 @@ bilgisayarda yeniden yazılmıştır. Windows'ta Direct3D 12 ve XAudio2, Android
   veya **Gerilmiş** (konsoldaki gibi).
 - Klavye ve fare: fareyle kamera, değiştirilebilir tuşlar, oyunun kendi menülerinde fareyle tıklama.
 - SDL3 üzerinden Xbox, PlayStation ve Switch Pro kontrolcüleri.
+- Ekrandaki düğme simgeleri kullanılan cihaza uyar: Xbox, PlayStation ya da klavye ve fare (atadığın tuşlarla).
 - Oyunun kendi görünümünde, İngilizce veya Türkçe oyun içi ayarlar menüsü.
 - İsteğe bağlı açılış logo videolarını atlama.
 - Oyunun kendi saniyede 30 karesine boşa beklemeden sabitlenir: düşük işlemci kullanımı, telefonlarda az ısınma.

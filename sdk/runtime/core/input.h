@@ -42,6 +42,9 @@ Pointer TakePointer();
 // buttons are not controller buttons (and stay off for the game after the menu, until let go)
 void SetPointerMode(bool menus);
 bool PadSeen();  // a controller other than the keyboard was used last
+// what the player used last, for the button pictures (core/button_art.h)
+enum class Device : uint32_t { Xbox, PlayStation, Keyboard };
+Device ActiveDevice();
 
 void Init();  // window thread, before boot
 // keyboard and mouse as controller 1 (settings keyboard_mouse, mouse_sensitivity): the game window's raw mouse

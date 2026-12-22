@@ -37,6 +37,7 @@ OpenGL ES on Android.
   (4:3 in the middle) or **Stretched** (as on the console).
 - Keyboard and mouse: a mouse camera, rebindable keys, and mouse clicks on the game's own menus.
 - Xbox, PlayStation and Switch Pro controllers via SDL3.
+- On-screen button prompts match the device in use: Xbox, PlayStation, or keyboard and mouse (with your key bindings).
 - An in-game settings menu in the game's own look, in English or Turkish.
 - Optional skipping of the intro logo movies.
 - Paced to the game's own 30 frames a second, without busy waiting: low CPU use and little heat on phones.

@@ -54,6 +54,7 @@ struct Settings {
     bool keyboard_mouse = true;      // keyboard and mouse drive controller 1 while the game window has the focus
     uint32_t mouse_sensitivity = 100;  // percent: 100 turns the camera fully at about 1500 mouse counts a second
     bool invert_mouse_x = false, invert_mouse_y = false;
+    uint32_t button_pictures = 0;    // 0 the device used last, 1 Xbox, 2 PlayStation, 3 keyboard and mouse
     KeyBindings keys;
     uint32_t volume = 100;           // percent, the whole output
     bool mute_in_background = false;  // no sound while another window is in front

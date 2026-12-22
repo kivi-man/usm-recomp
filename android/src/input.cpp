@@ -366,6 +366,7 @@ namespace input {
 
 namespace {
 std::atomic<uint32_t> g_menu_pad[4]{};
+std::atomic<Device> g_device{Device::Xbox};  // used last: a controller, or the touch controls (Xbox)
 std::mutex g_inject_lock;
 std::deque<uint32_t> g_inject;
 uint64_t g_inject_start = 0;
@@ -383,10 +384,17 @@ void Init() {
 
 Pad Poll(int port) {
     Pad p;
+    Device kind = Device::Xbox;
     {
         std::lock_guard lock(droid::g_pad_lock);
         if (SDL_Gamepad* pad = port >= 0 && port < 4 ? droid::g_pads[port] : nullptr) {
             p.connected = true;
+            switch (SDL_GetRealGamepadType(pad)) {
+                case SDL_GAMEPAD_TYPE_PS3:
+                case SDL_GAMEPAD_TYPE_PS4:
+                case SDL_GAMEPAD_TYPE_PS5: kind = Device::PlayStation; break;
+                default: break;
+            }
             constexpr SDL_GamepadButton kButtons[] = {
                 SDL_GAMEPAD_BUTTON_DPAD_UP,    SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_GAMEPAD_BUTTON_DPAD_LEFT,
                 SDL_GAMEPAD_BUTTON_DPAD_RIGHT, SDL_GAMEPAD_BUTTON_START,     SDL_GAMEPAD_BUTTON_BACK,
@@ -405,10 +413,18 @@ Pad Poll(int port) {
             p.ry = int16_t(-1 - axis(SDL_GAMEPAD_AXIS_RIGHTY));
         }
     }
+    if (p.connected) {  // pressed on this controller: its pictures from now on
+        bool pressed = p.buttons != 0 || std::abs(int(p.lx)) > 16000 || std::abs(int(p.ly)) > 16000;
+        for (uint8_t a : p.analog) pressed = pressed || a > 0x40;
+        if (pressed) g_device = kind;
+    }
     if (port == 0) {
         // the touch controls on controller 1, over whatever a controller there does
         droid::TouchPad t = droid::TouchState();
         p.connected = true;
+        bool touched = t.buttons != 0 || t.lx != 0 || t.ly != 0;
+        for (uint8_t a : t.analog) touched = touched || a != 0;
+        if (touched) g_device = Device::Xbox;
         p.buttons |= t.buttons;
         for (int i = 0; i < 8; i++) p.analog[i] = std::max(p.analog[i], t.analog[i]);
         auto stick = [](float v) { return int16_t(std::clamp(v, -1.0f, 1.0f) * 32767.0f); };
@@ -451,7 +467,9 @@ uint32_t MenuButtons() {
     return m;
 }
 
-bool PadSeen() { return true; }  // no keyboard here: the game's own button pictures
+bool PadSeen() { return true; }  // no keyboard here: button pictures always
+// the touch buttons are named as the Xbox controller's
+Device ActiveDevice() { return g_device.load(); }
 
 void PressConfirm() { InjectPress(kMenuA); }
 

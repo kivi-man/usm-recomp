@@ -22,8 +22,35 @@
 #include <vector>
 
 #include "app/app.h"
+#include "core/button_art.h"
 #include "core/log.h"
 #include "kernel/disc.h"
+
+// one 4x4 DXT3 block: 4-bit alpha, then the colour block always in its four-colour form
+void UsmDecodeDxt3(const uint8_t* blk, uint32_t* out, int pitch) {
+    uint16_t c0, c1;
+    std::memcpy(&c0, blk + 8, 2);
+    std::memcpy(&c1, blk + 10, 2);
+    auto rgb = [](uint16_t c, int* o) {
+        o[0] = (c >> 11 & 31) * 255 / 31;
+        o[1] = (c >> 5 & 63) * 255 / 63;
+        o[2] = (c & 31) * 255 / 31;
+    };
+    int p[4][3];
+    rgb(c0, p[0]);
+    rgb(c1, p[1]);
+    for (int k = 0; k < 3; k++) {
+        p[2][k] = (2 * p[0][k] + p[1][k]) / 3;
+        p[3][k] = (p[0][k] + 2 * p[1][k]) / 3;
+    }
+    uint32_t idx;
+    std::memcpy(&idx, blk + 12, 4);
+    for (int i = 0; i < 16; i++) {
+        int a = (blk[i / 2] >> ((i & 1) * 4) & 15) * 17;
+        const int* c = p[idx >> (i * 2) & 3];
+        out[(i / 4) * pitch + i % 4] = uint32_t(c[0]) | uint32_t(c[1]) << 8 | uint32_t(c[2]) << 16 | uint32_t(a) << 24;
+    }
+}
 
 namespace {
 
@@ -82,32 +109,6 @@ uint32_t U32(const std::vector<uint8_t>& b, size_t at) {
     return v;
 }
 
-// one 4x4 DXT3 block: 4-bit alpha, then the colour block always in its four-colour form
-void DecodeDxt3(const uint8_t* blk, uint32_t* out, int pitch) {
-    uint16_t c0, c1;
-    std::memcpy(&c0, blk + 8, 2);
-    std::memcpy(&c1, blk + 10, 2);
-    auto rgb = [](uint16_t c, int* o) {
-        o[0] = (c >> 11 & 31) * 255 / 31;
-        o[1] = (c >> 5 & 63) * 255 / 63;
-        o[2] = (c & 31) * 255 / 31;
-    };
-    int p[4][3];
-    rgb(c0, p[0]);
-    rgb(c1, p[1]);
-    for (int k = 0; k < 3; k++) {
-        p[2][k] = (2 * p[0][k] + p[1][k]) / 3;
-        p[3][k] = (p[0][k] + 2 * p[1][k]) / 3;
-    }
-    uint32_t idx;
-    std::memcpy(&idx, blk + 12, 4);
-    for (int i = 0; i < 16; i++) {
-        int a = (blk[i / 2] >> ((i & 1) * 4) & 15) * 17;
-        const int* c = p[idx >> (i * 2) & 3];
-        out[(i / 4) * pitch + i % 4] = uint32_t(c[0]) | uint32_t(c[1]) << 8 | uint32_t(c[2]) << 16 | uint32_t(a) << 24;
-    }
-}
-
 bool Atlas(const std::vector<uint8_t>& pack, uint32_t at, app::BitmapFont& f) {
     if (at + 128 > pack.size() || std::memcmp(pack.data() + at, "DDS ", 4) != 0) return false;
     f.height = int(U32(pack, at + 12));
@@ -121,7 +122,7 @@ bool Atlas(const std::vector<uint8_t>& pack, uint32_t at, app::BitmapFont& f) {
     const uint8_t* src = pack.data() + at + 128;
     for (int by = 0; by < f.height / 4; by++)
         for (int bx = 0; bx < f.width / 4; bx++, src += 16)
-            DecodeDxt3(src, f.rgba.data() + size_t(by * 4) * f.width + bx * 4, f.width);
+            UsmDecodeDxt3(src, f.rgba.data() + size_t(by * 4) * f.width + bx * 4, f.width);
     return true;
 }
 
@@ -181,6 +182,25 @@ bool Font(const std::vector<uint8_t>& pack, const FontPlace& place, app::BitmapF
     return false;
 }
 
+// the PlayStation pictures under the game's atlas, at 0x100 past the characters they stand in for
+void AddPlayStation(app::BitmapFont& f) {
+    const std::vector<app::BitmapFont::Glyph> game = f.glyphs;
+    const int columns = f.width / 32;
+    int n = 0;
+    for (const auto& g : game) {
+        const int x = n % columns * 32 + 2, y = f.height + 2;
+        std::vector<uint32_t> cell(32 * 32, 0);
+        if (g.ch < 0xE000 || !button_art::Draw(input::Device::PlayStation, int(g.ch - 0xE000), cell, 32, 32, 2, 2, 1)) continue;
+        if (n % columns == 0) f.rgba.resize(f.rgba.size() + size_t(f.width) * 32, 0);
+        const int row = n / columns * 32;
+        for (int j = 0; j < 32; j++)
+            std::copy_n(cell.data() + j * 32, 32, f.rgba.data() + size_t(f.height + row + j) * f.width + x - 2);
+        f.glyphs.push_back({g.ch + 0x100, x, y + row, button_art::kCell, button_art::kCell, g.adv, g.gx, g.gy});
+        n++;
+    }
+    f.height = int(f.rgba.size() / size_t(f.width));
+}
+
 bool LoadSkin(app::MenuSkin& skin) {
     Pak pak;
     if (!pak.Open()) {
@@ -201,6 +221,7 @@ bool LoadSkin(app::MenuSkin& skin) {
         if (!pak.Read(off, pack.data(), size)) return false;
         bool ok = Font(pack, kText, skin.text, "text") && Font(pack, kTitle, skin.title, "heading");
         if (ok && Font(pack, kButtons, skin.buttons, "button")) {
+            AddPlayStation(skin.buttons);
             skin.a = 0xE000 + 34;
             skin.x = 0xE000 + 35;
             skin.y = 0xE000 + 36;
