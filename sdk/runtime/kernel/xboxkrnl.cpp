@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <ctime>
 
+#include "core/agent.h"
 #include "app/app.h"
 #include "kernel/crypto.h"
 #include "kernel/exports.h"
@@ -370,6 +371,7 @@ KERNEL_EXPORT(165, MmAllocateContiguousMemory, 1) {
 }
 KERNEL_EXPORT(166, MmAllocateContiguousMemoryEx, 5) {
     uint32_t r = mem::AllocContiguous(a[0], a[1], std::min<uint32_t>(a[2], mem::kTitlePhysical - 1), a[3]);
+    if (r) mem::SetContiguousProtect(r, a[0], a[4]);
     if (g_memtrace) LOGW("memtrace: allocex %X prot %X -> %08X from %08X %s", a[0], a[4], r, R32(ctx.esp), x86_describe(R32(ctx.esp)).c_str());
     return r;
 }
@@ -383,10 +385,20 @@ KERNEL_EXPORT(178, MmPersistContiguousMemory, 3) { return 0; }
 KERNEL_EXPORT(175, MmLockUnlockBufferPages, 3) { return 0; }
 KERNEL_EXPORT(176, MmLockUnlockPhysicalPage, 2) { return 0; }
 KERNEL_EXPORT(180, MmQueryAllocationSize, 1) { return mem::AllocationSize(a[0]); }
-KERNEL_EXPORT(182, MmSetAddressProtect, 3) { return 0; }
+KERNEL_EXPORT(182, MmSetAddressProtect, 3) {
+    mem::SetContiguousProtect(a[0], a[1], a[2]);
+    return 0;
+}
 // PAGE_READWRITE where memory is committed, 0 (no access) elsewhere. Spider-Man 2 finds its stack's top by stepping up
 // 64 KB at a time while the page is read/write; answering read/write everywhere made that loop wrap forever.
-KERNEL_EXPORT(179, MmQueryAddressProtect, 1) { return mem::IsCommitted(a[0]) ? 4 : 0; }
+// Contiguous memory answers with the protection it was allocated with: Ultimate Spider-Man's free (0x001619F0) gives a
+// block back with XPhysicalFree only when PAGE_WRITECOMBINE is set, and else hands it to operator delete. A plain 4 here
+// kept every vertex buffer it ever freed, until the title's 64 MB ran out in the cut scenes.
+KERNEL_EXPORT(179, MmQueryAddressProtect, 1) {
+    if (!mem::IsCommitted(a[0])) return 0;
+    if (agent::On() && agent::Knob("oldprotect") > 0) return 4;  // as before, to compare
+    return (a[0] >> 28) == (mem::kContiguousBase >> 28) ? mem::ContiguousProtect(a[0]) : 4;
+}
 KERNEL_EXPORT(167, MmAllocateSystemMemory, 2) { return mem::AllocSystem(a[0], 0x1000); }
 KERNEL_EXPORT(172, MmFreeSystemMemory, 2) {
     mem::FreeSystem(a[0]);

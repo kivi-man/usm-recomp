@@ -26,6 +26,7 @@
 #include <cwctype>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -35,8 +36,17 @@
 #include <imgui_internal.h>
 
 #include "app/app.h"
+#include "app/films_hd.h"
+#include "app/story_moments.h"
+#include "app/menu_look.h"
+#include "app/photo.h"
+#include "app/recorder.h"
+#include "audio/microphone.h"
 #include "core/agent.h"
 #include "core/button_art.h"
+#include "gpu/far_city.h"
+#include "gpu/sea.h"
+#include "gpu/ui_pack.h"
 #include "core/input.h"
 #include "core/log.h"
 
@@ -45,8 +55,11 @@ namespace app {
 namespace {
 
 std::atomic<bool> g_open{false};
-std::atomic<bool> g_from_game{false};  // opened from the game's own pause menu (its Options line)
-std::atomic<bool> g_game_pass{false};  // the next Options press goes to the game's page
+// the pages are also shown inside the game's own menu (GamePage* below, on the game's thread): one at a time
+std::recursive_mutex g_lock;
+bool g_in_game = false;             // the items being built are for the game's menu
+std::atomic<bool> g_grab{false};    // a key binding is waiting there: the game gets no input until every key is up
+double g_changed = 0, g_fps = 0;
 bool g_was_open = false;
 // the mouse's clicks count once the menu has been open a moment and every mouse button was let go: the click that
 // opened it (the pause menu's OPTIONS) or a second click of a double click lands on no line of this menu
@@ -56,19 +69,20 @@ bool Clicked(int b) { return !g_clicks_off && ImGui::IsMouseClicked(b); }
 bool Dragging(int b) { return !g_clicks_off && ImGui::IsMouseDragging(b); }
 bool g_dirty = false;
 int g_tab = 0, g_sel = 0, g_scroll = 0;
-int g_capture = -1;            // the key action waiting for a key, -1 none
+std::atomic<int> g_capture{-1};  // the key action waiting for a key, -1 none
+uint64_t g_captured = 0;       // when the last one had its key
 bool g_capture_armed = false;  // every key was up since the capture started
 bool g_swallow_esc = false;    // the Esc that ended a capture does not close the menu
 
 // ---- fonts ----
 
-struct MenuFont {
-    ImFont* font = nullptr;
-    float cell = 18;      // the font's line height in its own pixels, drawn at that many grid lines
-    bool bitmap = false;  // the game's: grey letters with their own outline, coloured as drawn
-};
+}  // namespace
+namespace look {
 MenuFont g_text, g_title, g_buttons;
 MenuSkin g_skin;
+}  // namespace look
+using namespace look;
+namespace {
 bool g_have_skin = false;
 ImFont* g_system = nullptr;
 
@@ -118,7 +132,7 @@ ImFont* AddBitmapFont(const BitmapFont& bf, bool spacing_fix) {
         if (g.ch > 0xFFFF || !have.count(g.ch)) continue;
         float adv = float(g.adv);
         // every letter's ink overhangs its advance but M's, which leaves a gap after it ("GAM E" on the console too)
-        if (spacing_fix && g.ch == 'M') adv -= 3;
+        if (spacing_fix && g.ch == 'M') adv -= float(3 * bf.fine);
         int r = io.Fonts->AddCustomRectFontGlyph(font, ImWchar(g.ch), std::max(1, g.gw), std::max(1, g.gh), adv,
                                                  ImVec2(float(g.gx), float(g.gy)));
         g_pending.push_back({r, {{&bf, g.x, g.y, g.gw, g.gh, 0, 0, 1}}});
@@ -150,8 +164,8 @@ ImFont* AddBitmapFont(const BitmapFont& bf, bool spacing_fix) {
             if (!Ink(bf, m, mx0, my0, mx1, my1)) continue;
             float mw = (mx1 - mx0) * c.scale, mh = (my1 - my0) * c.scale;
             float cx = b.gx + (bx0 + bx1) * 0.5f;
-            float gap = c.marks > 1 ? mw * 0.5f - 1 : 0;  // two dots: their outlines just touch
-            float my = c.above ? b.gy + by0 - mh + 2 : b.gy + by1 - 3;
+            float gap = c.marks > 1 ? mw * 0.5f - float(bf.fine) : 0;  // two dots: their outlines just touch
+            float my = c.above ? b.gy + by0 - mh + 2.0f * bf.fine : b.gy + by1 - 3.0f * bf.fine;
             for (int k = 0; k < c.marks; k++) {
                 float mx = cx - mw * 0.5f + (c.marks > 1 ? (k ? gap : -gap) : 0);
                 left = std::min(left, mx), top = std::min(top, my);
@@ -225,6 +239,9 @@ void FillGlyphs() {
 
 // ---- text ----
 
+}  // namespace
+namespace look {
+
 // the menu's own text is written in English; T gives it in the menu language picked on the Language page
 // (Settings::menu_language: 0 English, 1 Turkish). Text with no entry stays as it is.
 bool Turkish() { return Get().menu_language == 1; }
@@ -237,6 +254,7 @@ const char* T(const char* en) {
         {"Language", "Dil"},
         {"Game", "Oyun"},
         {"Settings", "Ayarlar"},
+        {"Coming soon", "Çok yakında"},
         {"ON", "AÇIK"},
         {"OFF", "KAPALI"},
         {"Screen", "Ekran"},
@@ -248,7 +266,15 @@ const char* T(const char* en) {
         {"Desktop", "Masaüstü"},
         {"Resolution", "Çözünürlük"},
         {"The window and fullscreen size. Desktop: the display's own resolution.", "Pencere ve tam ekran boyutu. Masaüstü: ekranın kendi çözünürlüğü."},
+        {"Frame rate", "Kare hızı"},
+        {"30 (console)", "30 (konsol)"},
+        {"Unlimited", "Sınırsız"},
+        {"Pictures a second in play. More is smoother and heavier; V-Sync holds it to the display's rate. Movies stay at 30.", "Oyundaki saniyelik kare sayısı. Yükseği daha akıcı ve ağırdır; V-Sync ekranın hızında tutar. Videolar 30'da kalır."},
         {"Vertical sync (V-Sync)", "Dikey senkronizasyon (V-Sync)"},
+        {"Performance display (F2)", "Performans göstergesi (F2)"},
+        {"Small", "Küçük"},
+        {"Detailed", "Ayrıntılı"},
+        {"Shows the frame rate, the use of processor, graphics card and memory, and what holds the frame rate back.", "Kare hızını, işlemci, ekran kartı ve bellek kullanımını ve hızı neyin sınırladığını gösterir."},
         {"Prevents tearing. Off, input lag is slightly lower.", "Kare yırtılmasını önler. Kapalıyken giriş gecikmesi biraz azalır."},
         {"Output", "Çıkış"},
         {"the game draws 16:9", "oyun 16:9 çiziliyor"},
@@ -271,23 +297,46 @@ const char* T(const char* en) {
         {"Mute in background", "Arka plandayken sessiz"},
         {"The game goes quiet while another window is in front.", "Başka bir pencere öndeyken oyun sesi kesilir."},
         {"Sound and music levels are in the game's own options: Options in the pause menu.", "Oyun sesi ve müzik dengesi oyunun kendi seçeneklerinde: duraklatma menüsünde Seçenekler."},
-        {"Sound, music and vibration", "Oyun sesi, müzik ve titreşim"},
-        {"The game's own options page: sound and music levels, vibration, camera and controller.", "Oyunun kendi seçenekler sayfası: ses ve müzik düzeyleri, titreşim, kamera ve kumanda."},
+        {"Options", "Ayarlar"},
+        {"Move", "Gezin"},
+        {"Go back", "Geri"},
+        {"Choose a page", "Bir bölüm seç"},
+        {"Volume of the sound, the music and everything.", "Oyun sesi, müzik ve genel ses seviyesi."},
+        {"Fullscreen or window, resolution, V-Sync.", "Tam ekran ya da pencere, çözünürlük, V-Sync."},
+        {"Sharpness, textures, the distant city, the layout on wide screens.", "Netlik, dokular, uzaktaki şehir, geniş ekran düzeni."},
+        {"Vibration, camera, mouse and every key.", "Titreşim, kamera, fare ve bütün tuşlar."},
+        {"The language of the game and of these pages.", "Oyunun ve bu sayfaların dili."},
+        {"Intro movies, and everything back to its default.", "Açılış videoları ve her şeyi varsayılana döndürme."},
+        {"Game sound", "Oyun sesi"},
+        {"Music", "Müzik"},
+        {"Controller vibration", "Kol titreşimi"},
+        {"Invert stick horizontally", "Kolu yatayda ters çevir"},
+        {"Invert stick vertically", "Kolu dikeyde ters çevir"},
+        {"Controller setup", "Kol düzeni"},
+        {"VIEW", "GÖSTER"},
+        {"Effects and voices.", "Efektler ve konuşmalar."},
+        {"The score behind the action.", "Oyunun müzikleri."},
+        {"The controller shakes on hits and landings.", "Darbelerde ve inişlerde kol titrer."},
+        {"The controller's stick turns the camera the other way. Kept when the game is saved.", "Kolun çubuğu kamerayı ters yöne çevirir. Oyun kaydedilince saklanır."},
+        {"Up and down of the controller's stick swap. Kept when the game is saved.", "Kolun çubuğunda yukarı ve aşağı yer değiştirir. Oyun kaydedilince saklanır."},
+        {"What each button of the controller does.", "Kolun her düğmesi ne işe yarar."},
         {"Mouse", "Fare"},
         {"Keyboard and mouse", "Klavye ve fare"},
         {"The keyboard and mouse work as controller 1.", "Klavye ve fare 1. kumanda olarak çalışır."},
         {"Mouse sensitivity", "Fare hassasiyeti"},
         {"How fast the mouse turns the camera.", "Kameranın fareyle dönüş hızı."},
-        {"Invert horizontal axis", "Yatay ekseni ters çevir"},
-        {"Invert vertical axis", "Dikey ekseni ters çevir"},
+        {"Invert mouse horizontally", "Fareyi yatayda ters çevir"},
+        {"Invert mouse vertically", "Fareyi dikeyde ters çevir"},
         {"Key bindings", "Tuş atamaları"},
         {"This key is also bound to another action.", "Bu tuş başka bir eyleme de atanmış."},
         {"Confirm, then press the new key or mouse button. Esc: cancel, Delete: unbind.", "Onayla, sonra yeni tuşa ya da fare düğmesine bas. Esc: vazgeç, Delete: tuşu kaldır."},
         {"PRESS A KEY", "BİR TUŞA BAS"},
         {"Default keys", "Varsayılan tuşlar"},
         {"Every key goes back to its default.", "Bütün tuşlar ilk hallerine döner."},
+        {"Subtitles", "Altyazılar"},
+        {"The words of what is said, in the game's language, in play, cut scenes and movies.", "Söylenenlerin yazısı, oyunun dilinde: oyunda, ara sahnelerde ve videolarda."},
         {"Game language", "Oyun dili"},
-        {"The game's text and voices. Takes effect at the next start.", "Oyunun yazıları ve sesleri. Bir sonraki başlatmada uygulanır."},
+        {"The game's text and voices. Takes effect at the next start. Turkish: text only.", "Oyunun yazıları ve sesleri. Bir sonraki başlatmada uygulanır. Türkçe: yalnızca yazılar."},
         {"A language that is not on the disc starts the game in English.", "Diskte olmayan bir dil seçilirse oyun İngilizce açılır."},
         {"Menu language", "Menü dili"},
         {"The language of this settings menu.", "Bu ayarlar menüsünün dili."},
@@ -302,6 +351,22 @@ const char* T(const char* en) {
         {"Page", "Sayfa"},
         {"Close", "Kapat"},
         {"Button pictures", "Düğme simgeleri"},
+        {"2K textures", "2K dokular"},
+        {"Whole city in the distance", "Uzakta tüm şehir"},
+        {"Real buildings, streets, trees, cars and people as far as you can see, instead of plain boxes. Uses about 200 MB of video memory.", "Düz kutular yerine, göz alabildiğine gerçek binalar, sokaklar, ağaçlar, arabalar ve insanlar. Yaklaşık 200 MB ekran kartı belleği kullanır."},
+        {"The city, characters and cars from the upscaled pictures in assets/tex_2k. Uses more video memory.", "Şehir, karakterler ve araçlar assets/tex_2k içindeki büyütülmüş görsellerden gelir. Daha çok ekran kartı belleği kullanır."},
+        {"Water", "Su"},
+        {"New", "Yeni"},
+        {"Original", "Orijinal"},
+        {"New: the sea and the rivers move in real waves, with contour lines and foam at the shores. Original: the console's picture on a flat sheet.", "Yeni: deniz ve nehirler gerçek dalgalarla hareket eder; dalgalarda kontur çizgileri, kıyılarda köpük vardır. Orijinal: konsoldaki düz yüzey üstünde kayan resim."},
+        {"Suit damage", "Kostüm hasarı"},
+        {"Spider-Man's suit tears as he is hurt: holes, blood, cracked lenses. It mends as his health comes back.", "Örümcek Adam hasar aldıkça kostümü yırtılır: delikler, kan, çatlak lensler. Canı dolunca toparlanır."},
+        {"HD films", "HD filmler"},
+        {"The story's films from the upscaled ones in assets/films_hd. Counts from the next film on.", "Hikâye filmleri assets/films_hd içindeki büyütülmüş hallerinden gösterilir. Sonraki filmden itibaren geçerlidir."},
+        {"Surface depth", "Yüzey derinliği"},
+        {"Joints between bricks, paving stones, boards and roof tiles sink in as you look along them (parallax occlusion mapping).", "Tuğla, kaldırım taşı, tahta ve kiremit araları bakış açısına göre içeri çöker (POM)."},
+        {"4K interface pictures", "4K arayüz görselleri"},
+        {"Menus, fonts, icons and the mini-map from the upscaled pictures in assets/ui_4k.", "Menüler, yazı tipleri, simgeler ve mini harita assets/ui_4k içindeki büyütülmüş görsellerden gelir."},
         {"Automatic", "Otomatik"},
         {"Automatic: those of the device used last. Pick PlayStation if Steam or DS4Windows shows your controller as an Xbox one.", "Otomatik: en son kullanılan cihazınkiler. Steam ya da DS4Windows kolunuzu Xbox kolu gibi gösteriyorsa PlayStation'ı seçin."},
         {"Forward", "İleri"},
@@ -318,14 +383,219 @@ const char* T(const char* en) {
         {"Swing (RT)", "Sallan (RT)"},
         {"Pause (Start)", "Duraklat (Start)"},
         {"Map (Back)", "Harita (Back)"},
+        {"City goals", "Şehir hedefleri"},
+        {"Web rope (hold: aim)", "Ağ ipi (basılı: nişan al)"},
+        {"Reel web rope in", "Ağ ipini sar"},
+        {"Let web rope out", "Ağ ipini sal"},
+        {"Mask off / on (hold: change clothes)", "Maskeyi çıkar / tak (basılı: üstünü değiştir)"},
         {"Menu up (d-pad)", "Menü yukarı (d-pad)"},
         {"Menu down (d-pad)", "Menü aşağı (d-pad)"},
         {"Menu left (d-pad)", "Menü sol (d-pad)"},
         {"Menu right (d-pad)", "Menü sağ (d-pad)"},
         {"Left stick click", "Sol çubuk tıklaması"},
         {"Camera lock (right stick click)", "Kamera kilidi (sağ çubuk tıklaması)"},
+        {"Video recording on / off", "Video çekimi başlat / bitir"},
+        {"Microphone on / off", "Mikrofon aç / kapat"},
+        // video recording (recorder.cpp)
+        {"Video", "Video"},
+        {"Video recording", "Video çekimi"},
+        {"Record your play: quality, microphone, folder. The key starts and ends it.", "Oyununu videoya çek: kalite, mikrofon, klasör. Tuşu başlatır ve bitirir."},
+        {"Start recording", "Çekimi başlat"},
+        {"End recording", "Çekimi bitir"},
+        {"The same as the key %s. Notices, menus and the red dot are never in the video.", "%s tuşuyla aynı. Bildirimler, menüler ve kırmızı nokta videoya asla girmez."},
+        {"Quality", "Kalite"},
+        {"Low system", "Düşük sistem"},
+        {"Middle system", "Orta sistem"},
+        {"High system", "Yüksek sistem"},
+        {"Best quality", "Son kalite"},
+        {"Full HD, 30 pictures a second. Small files, light on the computer.", "Full HD, saniyede 30 kare. Küçük dosyalar, bilgisayarı yormaz."},
+        {"Full HD, 60 pictures a second.", "Full HD, saniyede 60 kare."},
+        {"As big as your screen, 60 pictures a second.", "Ekranın kadar büyük, saniyede 60 kare."},
+        {"As big as your screen, 60 pictures a second, the best your graphics card can make while you play. Large files.", "Ekranın kadar büyük, saniyede 60 kare; ekran kartının sen oynarken yapabildiği en iyisi. Dosyalar büyük olur."},
+        {"2x: bigger than the screen", "2x: ekrandan büyük"},
+        {"The game is drawn and recorded with more points than your screen has; you see it at the usual size. Heavy: if it is too much, 1.5x is lighter.", "Oyun ekranında olandan daha çok noktayla çizilir ve çekilir; sen her zamanki boyda görürsün. Ağırdır: fazla gelirse 1.5x daha hafiftir."},
+        {"Video: %u x %u, %u pictures a second", "Video: %u x %u, saniyede %u kare"},
+        {"About %s a minute, room for about %s on this disk", "Dakikası yaklaşık %s, bu diskte yaklaşık %s yer var"},
+        {"%d minutes", "%d dakikalık"},
+        {"%d hours", "%d saatlik"},
+        {"Microphone", "Mikrofon"},
+        {"Your voice goes into the video as a sound track of its own, beside the game's. The key %s turns it on and off while you play.", "Sesin videoya oyunun sesinden ayrı bir ses kanalı olarak girer. Oynarken %s tuşu açıp kapatır."},
+        {"Windows default", "Windows varsayılanı"},
+        {"unplugged", "takılı değil"},
+        {"Which microphone. If it is unplugged, Windows' own choice stands in until it is back.", "Hangi mikrofon. Çıkarılırsa geri takılana kadar Windows'un seçtiği kullanılır."},
+        {"Microphone in use", "Kullanılan mikrofon"},
+        {"Microphone loudness", "Mikrofon sesi"},
+        {"How loud your voice is in the video. 100 is as the microphone gives it.", "Sesinin videodaki yüksekliği. 100, mikrofonun verdiği gibidir."},
+        {"Folder", "Klasör"},
+        {"Where the videos go. Confirm opens Windows' own window to choose another folder.", "Videoların konduğu yer. Onaylayınca başka klasör seçmek için Windows penceresi açılır."},
+        {"Recording started", "Kayıt başladı"},
+        {"Recording finished", "Kayıt bitti"},
+        {"Recording stopped", "Kayıt durdu"},
+        {"No recording", "Kayıt yapılamadı"},
+        {"Microphone on", "Mikrofon açık"},
+        {"Microphone off", "Mikrofon kapalı"},
+        {"Picture", "Görüntü"},
+        {"Not enough graphics memory for the bigger picture: as big as the screen", "Büyük görüntü için ekran kartı belleği yetmiyor: ekran boyunda çekiliyor"},
+        {"This graphics card cannot make the bigger picture: as big as the screen", "Bu ekran kartı büyük görüntüyü yapamıyor: ekran boyunda çekiliyor"},
+        {"no H.264 encoder in this graphics card", "ekran kartında H.264 kodlayıcı yok"},
+        {"no HEVC encoder in this graphics card", "ekran kartında HEVC kodlayıcı yok"},
+        {"this Windows has no Media Foundation", "bu Windows'ta Media Foundation yok"},
+        {"no graphics memory", "ekran kartı belleği yetmedi"},
+        {"the file cannot be written", "dosya yazılamıyor"},
+        {"The folder is not there:", "Klasör yok:"},
+        {"The disk is nearly full.", "Disk dolmak üzere."},
+        {"This computer could not make the video:", "Bu bilgisayar videoyu yapamadı:"},
+        {"Something went wrong. Kept so far:", "Bir şey ters gitti. Buraya kadarı duruyor:"},
+        {"Too heavy for this computer", "Bu bilgisayara ağır geldi"},
+        {"The game goes back to the screen's size; the recording goes on.", "Oyun ekran boyuna döndü; kayıt sürüyor."},
         {"Skip intro movies", "Açılış videolarını atla"},
         {"The Marvel, Activision and Treyarch logos are not played; PRESS START comes as soon as the title loads.", "Marvel, Activision ve Treyarch logoları oynatılmaz; başlık yüklenince PRESS START hemen gelir."},
+        // the Developer page (src/retail/developer.cpp)
+        {"Developer", "Geliştirici"},
+        {"Places, missions, invulnerability, time of day, free camera.", "Yerler, görevler, ölümsüzlük, günün saati, serbest kamera."},
+        {"Developer menu (F4)", "Geliştirici menüsü (F4)"},
+        {"F4 opens and closes the Developer page while you play: places, missions, invulnerability and more.", "Oynarken F4 Geliştirici sayfasını açıp kapatır: yerler, görevler, ölümsüzlük ve dahası."},
+        {"Another story runs: your save stays as it was before.", "Başka bir hikâye sürüyor: kaydın önceki gibi kalır."},
+        {"Go to", "Şuraya git"},
+        {"Left and right choose the place, select goes there.", "Sol ve sağ yeri seçer, seç tuşu oraya götürür."},
+        {"Go to the free camera", "Serbest kameranın yerine git"},
+        {"Puts you where the free camera was last.", "Seni serbest kameranın en son durduğu yere koyar."},
+        {"Free camera", "Serbest kamera"},
+        {"The photo mode with a camera that flies as far as 600 metres. The game stands still.", "600 metre uzağa kadar uçan bir kamerayla fotoğraf modu. Oyun durur."},
+        {"Invulnerable", "Ölümsüzlük"},
+        {"Nothing hurts you, or your blows are the strongest, or both.", "Hiçbir şey canını yakmaz, ya da vuruşların en güçlüsü olur, ya da ikisi birden."},
+        {"Cannot be hurt", "Hasar almaz"},
+        {"Strongest blows", "En güçlü vuruş"},
+        {"Both", "İkisi birden"},
+        {"Full health", "Canı doldur"},
+        {"Your health is full again.", "Canın yeniden tam olur."},
+        {"Rain", "Yağmur"},
+        {"The city's light and weather. A mission may change it again.", "Şehrin ışığı ve havası. Bir görev bunu yine değiştirebilir."},
+        {"Speed of the game", "Oyunun hızı"},
+        {"Normal", "Normal"},
+        {"Half", "Yarı"},
+        {"A quarter", "Dörtte bir"},
+        {"A tenth", "Onda bir"},
+        {"Slow motion, until you set it back or leave the game.", "Ağır çekim; geri alana ya da oyundan çıkana kadar sürer."},
+        {"Start mission", "Görev başlat"},
+        {"While it runs, saving keeps your story as it was before. What you win here is not saved.", "Bu sürerken kayıt hikâyeni önceki hâliyle tutar. Burada kazandıkların kaydedilmez."},
+        {"Back to your own story", "Kendi hikâyene dön"},
+        {"Ends the mission and puts the story back to where it was before you started one here.", "Görevi bitirir ve hikâyeyi buradan görev başlatmadan önceki yerine koyar."},
+        {"Change to Venom", "Venom'a geç"},
+        {"Change to Spider-Man", "Örümcek Adam'a geç"},
+        {"Left and right choose, select starts it. While it runs, saving keeps your story as it was before.", "Sol ve sağ seçer, seç tuşu başlatır. Bu sürerken kayıt hikâyeni önceki hâliyle tutar."},
+        {"Our own scenes", "Bizim sahnelerimiz"},
+        {"Left and right choose, select starts it. The added scenes of this version; they do not count as seen.", "Sol ve sağ seçer, seç tuşu başlatır. Bu sürüme eklenen sahneler; izlenmiş sayılmazlar."},
+        {"The flood", "Su baskını"},
+        {"The red sky", "Kızıl gökyüzü"},
+        {"Down the cellar", "Bodruma iniş"},
+        {"The grave", "Mezar"},
+        {"All extras open", "Tüm ekstralar açık"},
+        {"Every costume, cover and picture of the extras, until you turn it off. Not saved.", "Ekstralardaki her kostüm, kapak ve resim; sen kapatana kadar. Kaydedilmez."},
+        {"DLC line on the title", "Ana menüde DLC satırı"},
+        {"The title's list shows it before its time, until you leave the game. Not saved.", "Ana menü satırı zamanından önce gösterir, oyundan çıkana kadar. Kaydedilmez."},
+        {"Hide the display", "Ekran göstergelerini gizle"},
+        {"No map, no health and no messages while you play.", "Oynarken harita, can ve mesajlar görünmez."},
+        {"Show your position", "Konumunu göster"},
+        {"Your place in the city in metres: east, height, north.", "Şehirdeki yerin, metre olarak: doğu, yükseklik, kuzey."},
+        {"The Parkers' roof, Queens", "Parker'ların çatısı, Queens"},
+        {"The Parkers' street, Queens", "Parker'ların sokağı, Queens"},
+        {"The Parkers' house, Queens", "Parker'ların evi, Queens"},
+        {"University (ESU)", "Üniversite (ESU)"},
+        {"1 Father's pride", "1 Babanın gururu"},
+        {"2 The workout", "2 Antrenman"},
+        {"3 Feeding time (Venom)", "3 Beslenme vakti (Venom)"},
+        {"5 Rhino's rampage", "5 Rhino'nun öfkesi"},
+        {"6 The fight with Rhino", "6 Rhino ile dövüş"},
+        {"7 Throw down (Venom)", "7 Kapışma (Venom)"},
+        {"8 The chase in the sky", "8 Gökyüzünde kovalamaca"},
+        {"9 The fight on the skyscraper", "9 Gökdelende dövüş"},
+        {"10 The Green Goblin", "10 Yeşil Goblin"},
+        {"11 The class trip", "11 Sınıf gezisi"},
+        {"15 The chase after Electro (Venom)", "15 Electro kovalamacası (Venom)"},
+        {"16 The fight with Electro (Venom)", "16 Electro ile dövüş (Venom)"},
+        {"17 The great escape (Venom)", "17 Büyük kaçış (Venom)"},
+        {"18 The fight with the Beetle (Venom)", "18 Beetle ile dövüş (Venom)"},
+        {"20 At Silver Sable's side", "20 Silver Sable'ın yanında"},
+        {"22 The last battle", "22 Son savaş"},
+        {"23 Venom's last fight", "23 Venom'un son dövüşü"},
+        // the photo mode (photo.cpp)
+        {"Photo mode", "Fotoğraf modu"},
+        {"Camera", "Kamera"},
+        {"Focus", "Odak"},
+        {"Light", "Işık"},
+        {"Colour", "Renk"},
+        {"Filter", "Filtre"},
+        {"Frame", "Çerçeve"},
+        {"Scene", "Sahne"},
+        {"Field of view", "Görüş açısı"},
+        {"Tilt", "Yana yatır"},
+        {"Camera speed", "Kamera hızı"},
+        {"Camera back to its start", "Kamerayı başa al"},
+        {"Depth of field", "Alan derinliği"},
+        {"On Spider-Man", "Spider-Man'de"},
+        {"On the middle", "Ortada"},
+        {"By hand", "Elle"},
+        {"Focus distance", "Odak uzaklığı"},
+        {"Blur", "Bulanıklık"},
+        {"Exposure", "Pozlama"},
+        {"Contrast", "Kontrast"},
+        {"Highlights", "Parlak yerler"},
+        {"Shadows", "Gölgeler"},
+        {"Bloom", "Işık taşması"},
+        {"Vignette", "Köşe karartma"},
+        {"Saturation", "Doygunluk"},
+        {"Temperature", "Sıcaklık"},
+        {"Tint", "Ton"},
+        {"Sharpness", "Keskinlik"},
+        {"Film grain", "Film greni"},
+        {"Colour fringes", "Renk kayması"},
+        {"Filter strength", "Filtre gücü"},
+        {"None", "Yok"},
+        {"Black and white", "Siyah beyaz"},
+        {"Noir", "Kara film"},
+        {"Sepia", "Sepya"},
+        {"Old film", "Eski film"},
+        {"Golden hour", "Altın saat"},
+        {"Cold night", "Soğuk gece"},
+        {"Cinema", "Sinema"},
+        {"Comic book", "Çizgi roman"},
+        {"Pencil", "Kara kalem"},
+        {"Symbiote", "Simbiyot"},
+        {"Picture shape", "Resim oranı"},
+        {"Whole screen", "Tam ekran"},
+        {"Border", "Kenarlık"},
+        {"Thin white", "İnce beyaz"},
+        {"Thin black", "İnce siyah"},
+        {"Comic panel", "Çizgi roman karesi"},
+        {"Instant photo", "Şipşak"},
+        {"Film strip", "Film şeridi"},
+        {"Guide lines", "Kılavuz çizgileri"},
+        {"Thirds", "Üçte bir"},
+        {"Cross", "Artı"},
+        {"Golden ratio", "Altın oran"},
+        {"Photo size", "Fotoğraf boyutu"},
+        {"As the screen", "Ekran kadar"},
+        {"Time of day", "Günün saati"},
+        {"As it is", "Olduğu gibi"},
+        {"Day", "Gündüz"},
+        {"Night", "Gece"},
+        {"Rainy night", "Yağmurlu gece"},
+        {"Sunset", "Gün batımı"},
+        {"People", "İnsanlar"},
+        {"Hidden", "Gizli"},
+        {"Shown", "Görünür"},
+        {"Every tool back to its start", "Tüm ayarları sıfırla"},
+        {"Take photo", "Fotoğraf çek"},
+        {"Hide panel", "Paneli gizle"},
+        {"Down", "Aşağı"},
+        {"Up", "Yukarı"},
+        {"Camera back", "Kamerayı başa al"},
+        {"Fast", "Hızlı"},
+        {"Hold and look", "Basılı tut, bak"},
+        {"Saved: photos/", "Kaydedildi: photos/"},
+        {"The photo could not be written", "Fotoğraf yazılamadı"},
+        {"Taking the photo...", "Fotoğraf çekiliyor..."},
     };
     if (!Turkish()) return en;
     auto it = kTurkish.find(en);
@@ -357,18 +627,13 @@ ImDrawList* g_dl = nullptr;
 
 ImVec2 P(float x, float y) { return ImVec2(x * g_u, y * g_u); }
 
-const ImU32 kOrangeTop = IM_COL32(255, 214, 96, 255), kOrangeBottom = IM_COL32(238, 112, 22, 255);
-const ImU32 kYellowTop = IM_COL32(255, 252, 190, 255), kYellowBottom = IM_COL32(255, 206, 38, 255);
-const ImU32 kCream = IM_COL32(246, 236, 214, 255), kGrey = IM_COL32(170, 165, 160, 255);
-const ImU32 kWarn = IM_COL32(255, 120, 96, 255), kBlack = IM_COL32(0, 0, 0, 255);
-
 float TextWidth(const MenuFont& f, float scale, const std::string& s) {
     return f.font->CalcTextSizeA(f.cell * scale * g_u, FLT_MAX, 0, s.c_str()).x / g_u;
 }
 
 // text at grid (x, y) = its line's top left; top and bottom colours make the game's gradient letters
 void Text(const MenuFont& f, float scale, float x, float y, const std::string& s, ImU32 top, ImU32 bottom,
-          float wrap = 0) {
+          float wrap) {
     float size = f.cell * scale * g_u;
     if (!f.bitmap) {  // the system font has no outline of its own
         for (int k = 0; k < 4; k++)
@@ -388,7 +653,7 @@ void TextRight(const MenuFont& f, float scale, float right, float y, const std::
 }
 
 // a slanted bar like the game's: (x0, y0)-(x1, y1) with its top edge pushed right by skew
-void Bar(float x0, float y0, float x1, float y1, float skew, ImU32 fill, float outline = 2) {
+void Bar(float x0, float y0, float x1, float y1, float skew, ImU32 fill, float outline) {
     ImVec2 pts[4] = {P(x0 + skew, y0), P(x1 + skew, y0), P(x1, y1), P(x0, y1)};
     g_dl->AddConvexPolyFilled(pts, 4, fill);
     if (outline > 0) g_dl->AddPolyline(pts, 4, kBlack, ImDrawFlags_Closed, outline * g_u * 0.75f);
@@ -463,6 +728,9 @@ float Button(float x, float ymid, uint32_t picture, const char* key) {
     return w + 3;
 }
 
+}  // namespace look
+namespace {
+
 // ---- the pages ----
 
 struct Item {
@@ -476,7 +744,7 @@ struct Item {
 };
 std::vector<Item> g_items;
 
-void Changed() { g_dirty = true; }
+void Changed() { g_dirty = true, g_changed = ImGui::GetTime(); }
 
 void Header(const char* label) { g_items.push_back({Item::kHeader, Upper(T(label))}); }
 void Note(const std::string& text) { g_items.push_back({Item::kNote, Upper(text.c_str())}); }
@@ -548,8 +816,8 @@ std::vector<Mode> Modes() {
     return modes;
 }
 
-enum Tab { kTabDisplay, kTabGraphics, kTabAudio, kTabControls, kTabLanguage, kTabGame, kTabCount };
-const char* kTabNames[kTabCount] = {"Display", "Graphics", "Audio", "Controls", "Language", "Game"};
+enum Tab { kTabDisplay, kTabGraphics, kTabAudio, kTabControls, kTabLanguage, kTabGame, kTabVideo, kTabCount };
+const char* kTabNames[kTabCount] = {"Display", "Graphics", "Audio", "Controls", "Language", "Game", "Video"};
 
 void DisplayPage(double fps) {
     Settings& s = Get();
@@ -573,7 +841,17 @@ void DisplayPage(double fps) {
                else s.width = modes[size_t(i - 1)].width, s.height = modes[size_t(i - 1)].height;
                ApplyDisplay();
            });
+    static const uint32_t kRates[] = {30, 60, 120, 0};
+    int rate = 0;
+    for (int i = 0; i < 4; i++)
+        if (kRates[i] == s.frame_rate) rate = i;
+    Choice("Frame rate", {"30 (console)", "60", "120", "Unlimited"}, rate,
+           "Pictures a second in play. More is smoother and heavier; V-Sync holds it to the display's rate. Movies stay at 30.",
+           [&s](int i) { s.frame_rate = kRates[i]; });
     Toggle("Vertical sync (V-Sync)", s.vsync, "Prevents tearing. Off, input lag is slightly lower.");
+    Choice("Performance display (F2)", {"OFF", "Small", "Detailed"}, int(std::min(s.performance_display, 2u)),
+           "Shows the frame rate, the use of processor, graphics card and memory, and what holds the frame rate back.",
+           [&s](int i) { s.performance_display = uint32_t(i); });
     Mode o = Output();
     Note(std::string(T("Output")) + " " + std::to_string(o.width) + " x " + std::to_string(o.height) + ", " +
          T(Widescreen() ? "the game draws 16:9" : "the game draws 4:3") + ", " + std::to_string(int(fps + 0.5)) + " FPS");
@@ -600,30 +878,25 @@ void GraphicsPage() {
                           "all of it 4:3 in the middle. Stretched: wide across, as on the console."
                         : "The output is 4:3; this only matters on a wide screen.",
            [&s](int i) { s.ui_layout = UiLayout(i); });
+    if (ui_pack::WorldAvailable()) Toggle("2K textures", s.tex_2k, "The city, characters and cars from the upscaled pictures in assets/tex_2k. Uses more video memory.");
+    if (gpu::far_city::Available()) Toggle("Whole city in the distance", s.far_city, "Real buildings, streets, trees, cars and people as far as you can see, instead of plain boxes. Uses about 200 MB of video memory.");
+    if (gpu::sea::Available())
+        Choice("Water", {"New", "Original"}, s.new_water ? 0 : 1,
+               "New: the sea and the rivers move in real waves, with contour lines and foam at the shores. Original: the console's picture on a flat sheet.",
+               [&s](int i) { s.new_water = i == 0; });
+    if (ui_pack::HeightAvailable()) Toggle("Surface depth", s.pom, "Joints between bricks, paving stones, boards and roof tiles sink in as you look along them (parallax occlusion mapping).");
+    Toggle("Suit damage", s.suit_damage, "Spider-Man's suit tears as he is hurt: holes, blood, cracked lenses. It mends as his health comes back.");
+    if (ui_pack::Available()) Toggle("4K interface pictures", s.ui_4k, "Menus, fonts, icons and the mini-map from the upscaled pictures in assets/ui_4k.");
+    if (films_hd::Available()) Toggle("HD films", s.films_hd, "The story's films from the upscaled ones in assets/films_hd. Counts from the next film on.");
 }
-
-void GameOptionsLine();
 
 void AudioPage() {
     Settings& s = Get();
     Header("Audio");
     Slider("Master volume", s.volume, 0, 100, 5, "All of the game's sound.");
     Toggle("Mute in background", s.mute_in_background, "The game goes quiet while another window is in front.");
-    GameOptionsLine();
-}
-
-// the game's own options page (sound and music levels, vibration, camera inversion, the controller picture)
-void GameOptionsLine() {
-    if (!g_from_game) {
-        Note(T("Sound and music levels are in the game's own options: Options in the pause menu."));
-        return;
-    }
-    Action("Sound, music and vibration", "The game's own options page: sound and music levels, vibration, camera and controller.", [] {
-        g_game_pass = true;
-        g_open = false;
-        input::PressConfirm();
-        LOGI("menu: on to the game's own options page");
-    });
+    // in the game's menu they are lines of this page (src/retail/options_page.cpp)
+    if (!g_in_game) Note(T("Sound and music levels are in the game's own options: Options in the pause menu."));
 }
 
 void ControlsPage() {
@@ -635,8 +908,8 @@ void ControlsPage() {
     Header("Mouse");
     Toggle("Keyboard and mouse", s.keyboard_mouse, "The keyboard and mouse work as controller 1.");
     Slider("Mouse sensitivity", s.mouse_sensitivity, 10, 400, 10, "How fast the mouse turns the camera.");
-    Toggle("Invert horizontal axis", s.invert_mouse_x, nullptr);
-    Toggle("Invert vertical axis", s.invert_mouse_y, nullptr);
+    Toggle("Invert mouse horizontally", s.invert_mouse_x, nullptr);
+    Toggle("Invert mouse vertically", s.invert_mouse_y, nullptr);
     Header("Key bindings");
     for (uint32_t i = 0; i < kKeyCount; i++) {
         bool clash = false;
@@ -657,13 +930,20 @@ void ControlsPage() {
 void LanguagePage() {
     Settings& s = Get();
     Header("Game language");
-    static const uint32_t kIds[] = {1, 3, 4, 5, 6};
+    static const uint32_t kIds[] = {1, 3, 4, 5, 6, kTurkish};
+    static const bool turkish = std::filesystem::exists(ExeDir() / "assets" / "texts_tr.tsv");
+    std::vector<std::string> names = {"ENGLISH", "DEUTSCH", "FRANÇAIS", "ESPAÑOL", "ITALIANO"};  // upper case here: no Turkish İ in them
+    if (turkish) names.push_back("Türkçe");
     uint32_t cur = s.language ? s.language : 1;
     int li = 0;
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < int(names.size()); i++)
         if (kIds[i] == cur) li = i;
-    Choice("Language", {"English", "Deutsch", "Français", "Español", "Italiano"}, li,
-           "The game's text and voices. Takes effect at the next start.", [&s](int i) { s.language = kIds[i]; });
+    Choice("Language", names, li, "The game's text and voices. Takes effect at the next start. Turkish: text only.", [&s](int i) {
+        s.language = kIds[i];
+        if (s.language == kTurkish) s.menu_language = 1;
+    });
+    static const bool words = std::filesystem::exists(ExeDir() / "assets" / "subtitles.tsv");
+    if (words) Toggle("Subtitles", s.subtitles, "The words of what is said, in the game's language, in play, cut scenes and movies.");
     Note(T("A language that is not on the disc starts the game in English."));
     Header("Menu language");
     Choice("Menu language", {"English", "Türkçe"}, int(std::min<uint32_t>(s.menu_language, 1)), "The language of this settings menu.",
@@ -672,7 +952,6 @@ void LanguagePage() {
 
 void GamePage() {
     Header("Game");
-    GameOptionsLine();
     for (const Option& o : kGame.options)
         if (o.label && o.flag) Toggle(o.label, *o.flag, o.help);
     Header("Settings");
@@ -681,10 +960,73 @@ void GamePage() {
         Settings& s = Get();
         bool mode_changed = fresh.display_mode != s.display_mode || fresh.width != s.width || fresh.height != s.height;
         std::string ip = s.join_ip;
+        fresh.rec_folder = s.rec_folder;
         s = fresh;
         s.join_ip = ip;
         if (mode_changed) ApplyDisplay();
     });
+}
+
+void VideoPage() {
+    Settings& s = Get();
+    const std::string key = KeyName(s.keys.vk[kKeyRecord]), mic_key = KeyName(s.keys.vk[kKeyMicrophone]);
+    static char help[2][400];
+    std::snprintf(help[0], sizeof help[0], T("The same as the key %s. Notices, menus and the red dot are never in the video."), key.c_str());
+    std::snprintf(help[1], sizeof help[1], T("Your voice goes into the video as a sound track of its own, beside the game's. The key %s turns it on and off while you play."), mic_key.c_str());
+    Header("Video recording");
+    Action(recorder::Recording() ? "End recording" : "Start recording", help[0], [] { recorder::Toggle(); });
+    g_items.back().value = Upper(key.c_str());
+    static const char* kSay[] = {"Full HD, 30 pictures a second. Small files, light on the computer.", "Full HD, 60 pictures a second.",
+                                 "As big as your screen, 60 pictures a second.",
+                                 "As big as your screen, 60 pictures a second, the best your graphics card can make while you play. Large files."};
+    const uint32_t q = std::min(s.rec_quality, 3u);
+    Choice("Quality", {"Low system", "Middle system", "High system", "Best quality"}, int(q), kSay[q], [&s](int i) { s.rec_quality = uint32_t(i); });
+    if (q >= recorder::kHigh)
+        Choice("2x: bigger than the screen", {"OFF", "1.5x", "2x"}, int(std::min(s.rec_bigger, 2u)),
+               "The game is drawn and recorded with more points than your screen has; you see it at the usual size. Heavy: if it is too much, 1.5x is lighter.",
+               [&s](int i) { s.rec_bigger = uint32_t(i); });
+    char line[200];
+    const recorder::Size size = recorder::Output(q, s.rec_bigger);
+    std::snprintf(line, sizeof line, T("Video: %u x %u, %u pictures a second"), size.w, size.h, size.fps);
+    Note(line);
+    const double mb = recorder::MegabytesAMinute(q, s.rec_bigger), left = recorder::MinutesLeft(q, s.rec_bigger);
+    char each[32], room[48];
+    std::snprintf(each, sizeof each, mb >= 1000 ? "%.1f GB" : "%.0f MB", mb >= 1000 ? mb / 1000 : mb);
+    std::snprintf(room, sizeof room, T(left >= 180 ? "%d hours" : "%d minutes"), int(left >= 180 ? left / 60 : left));
+    std::snprintf(line, sizeof line, T("About %s a minute, room for about %s on this disk"), each, room);
+    Note(line);
+    Header("Microphone");
+    Toggle("Microphone", s.rec_mic, help[1], [&s] { if (recorder::Recording()) recorder::Microphone(s.rec_mic); });
+    const std::vector<audio::microphone::Device> found = audio::microphone::Devices();
+    auto brief = [](const std::string& n) {  // what fits on the line
+        size_t at = 0, letters = 0;
+        for (; at < n.size() && letters < 27; letters++)
+            do at++;
+            while (at < n.size() && (n[at] & 0xC0) == 0x80);
+        return at < n.size() ? n.substr(0, at) + "..." : n;
+    };
+    std::vector<std::string> names{"Windows default"};
+    int cur = 0;
+    for (size_t i = 0; i < found.size(); i++) {
+        names.push_back(brief(found[i].name));
+        if (found[i].id == s.rec_mic_device) cur = int(i) + 1;
+    }
+    if (!cur && !s.rec_mic_device.empty()) names.push_back(brief(s.rec_mic_name) + " (" + T("unplugged") + ")"), cur = int(names.size()) - 1;
+    Choice("Microphone in use", names, cur, "Which microphone. If it is unplugged, Windows' own choice stands in until it is back.", [&s, found](int i) {
+        if (i > int(found.size())) return;  // the unplugged one: stays
+        s.rec_mic_device = i ? found[size_t(i - 1)].id : "", s.rec_mic_name = i ? found[size_t(i - 1)].name : "";
+    });
+    Slider("Microphone loudness", s.rec_mic_volume, 0, 200, 10, "How loud your voice is in the video. 100 is as the microphone gives it.");
+    Header("Folder");
+    Action("Folder", "Where the videos go. Confirm opens Windows' own window to choose another folder.", [] { recorder::ChooseFolder(); });
+    std::string at = recorder::Folder();
+    for (char& c : at) if (c == '\\') c = '/';  // the game's letters have no backslash
+    if (at.size() > 40) {
+        size_t cut = at.size() - 37;
+        while (cut < at.size() && (at[cut] & 0xC0) == 0x80) cut++;
+        at = "..." + at.substr(cut);
+    }
+    g_items.back().value = at;
 }
 
 void BuildItems(double fps) {
@@ -696,10 +1038,15 @@ void BuildItems(double fps) {
         case kTabControls: ControlsPage(); break;
         case kTabLanguage: LanguagePage(); break;
         case kTabGame: GamePage(); break;
+        case kTabVideo: VideoPage(); break;
     }
 }
 
-bool KeyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+// agent mode: no real keys, only "set menukey VK"
+bool KeyDown(int vk) {
+    if (agent::On()) return vk == int(agent::Knob("menukey"));
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
 
 // the capture: once every key is up, the next key or mouse button pressed is the binding; Esc (or B) cancels,
 // Delete or Backspace unbinds
@@ -707,7 +1054,7 @@ void Capture() {
     if (g_capture < 0) return;
     bool any = false;
     for (int vk = 1; vk < 255; vk++)
-        if (vk != VK_F1 && KeyDown(vk)) any = true;
+        if (vk != VK_F1 && vk != VK_F2 && vk != VK_F4 && KeyDown(vk)) any = true;
     if (!g_capture_armed) {
         g_capture_armed = !any && !(input::MenuButtons() & input::kMenuA);
         return;
@@ -717,7 +1064,7 @@ void Capture() {
         return;
     }
     for (int vk = 1; vk < 255; vk++) {
-        if (vk == VK_F1 || vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || !KeyDown(vk)) continue;
+        if (vk == VK_F1 || vk == VK_F2 || vk == VK_F4 || vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || !KeyDown(vk)) continue;
         if (vk == VK_ESCAPE) {
             g_swallow_esc = true;
         } else if (vk == VK_DELETE || vk == VK_BACK) {
@@ -727,6 +1074,7 @@ void Capture() {
             Get().keys.vk[g_capture] = uint32_t(vk);
             Changed();
         }
+        g_captured = GetTickCount64();
         g_capture = -1;
         return;
     }
@@ -810,21 +1158,68 @@ void TurnPage(int d, double fps) {
 
 }  // namespace
 
-bool MenuOpen() { return g_open.load() || (agent::On() && agent::Knob("menu") > 0); }
+namespace {
+bool Shown() { return g_open.load() || (agent::On() && agent::Knob("menu") > 0); }
+}
+bool MenuOpen() { return Shown() || g_grab.load() || photo::On(); }
+bool SettingsOpen() { return Shown(); }
+bool KeyAwaited() { return g_capture >= 0 || GetTickCount64() - g_captured < 700; }
 
-void OpenMenuFromGame() {
-    g_from_game = true;
-    g_open = true;
-    LOGI("menu: settings opened from the game's menu");
+// ---- the pages inside the game's own menu ----
+
+bool GamePages() { return !(agent::On() && agent::Knob("oldoptions") > 0); }
+
+std::string MenuText(const char* english) { return Upper(T(english)); }
+
+std::vector<PageLine> GamePageLines(int page, bool options) {
+    std::lock_guard lock(g_lock);
+    const int tab = std::exchange(g_tab, page);
+    g_in_game = options;
+    BuildItems(g_fps);
+    g_in_game = false;
+    g_tab = tab;
+    std::vector<PageLine> out;
+    for (const Item& it : g_items) out.push_back({PageLine::Kind(it.kind), it.label, it.value, it.help, it.fill, it.warn});
+    return out;
 }
 
-bool TakeGameOptionsPass() { return g_game_pass.exchange(false); }
+void GamePageStep(int page, int line, int d) {
+    std::lock_guard lock(g_lock);
+    GamePageLines(page, false);
+    if (line < 0 || line >= int(g_items.size()) || !g_items[size_t(line)].step) return;
+    const Item it = g_items[size_t(line)];  // a step may build the items again
+    it.step(it.kind == Item::kKey ? 0 : d);
+    if (g_capture >= 0) g_grab = true;
+}
+
+void GamePageTick() {
+    if (!g_grab) return;
+    std::lock_guard lock(g_lock);
+    if (g_capture >= 0) {
+        Capture();
+        g_swallow_esc = false;  // held keys stay off below
+        return;
+    }
+    for (int vk = 1; vk < 255; vk++)
+        if (KeyDown(vk)) return;
+    if (!input::MenuButtons()) g_grab = false;
+}
+
+void GamePageLeave() {
+    std::lock_guard lock(g_lock);
+    if (g_grab.exchange(false)) g_capture = -1;
+}
 
 void ToggleMenu() {
     bool open = !g_open.load();
     g_open = open;
-    if (open) g_from_game = false;
     LOGI("menu: settings %s", open ? "opened" : "closed");
+}
+
+void StepPerformanceDisplay() {
+    std::lock_guard lock(g_lock);
+    Get().performance_display = (Get().performance_display + 1) % 3;
+    Changed();
 }
 
 void SetupMenuFonts() {
@@ -845,14 +1240,18 @@ void SetupMenuFonts() {
         g_system = io.Fonts->AddFontDefault(&cfg);
     }
     ImFont* heading = io.Fonts->AddFontFromFileTTF((base + "seguisb.ttf").c_str(), px * 1.25f, &cfg, ranges);
+    // the story moments' words: large, letters and digits only
+    static const ImWchar words[] = {0x0020, 0x005A, 0x00D6, 0x00D6, 0};
+    moments::SetFont(io.Fonts->AddFontFromFileTTF((base + "segoeuisl.ttf").c_str(), px * 2.8f, &cfg, words));
     g_text = {g_system, px * 0.9f, false};
     g_title = {heading ? heading : g_system, px * 1.2f, false};
     g_have_skin = kGame.menu_skin && kGame.menu_skin(g_skin);
     if (g_have_skin) {
-        g_text = {AddBitmapFont(g_skin.text, true), float(g_skin.text.cell), true};
-        g_title = {AddBitmapFont(g_skin.title, true), float(g_skin.title.cell), true};
+        g_text = {AddBitmapFont(g_skin.text, true), float(g_skin.text.cell / g_skin.text.fine), true};
+        g_title = {AddBitmapFont(g_skin.title, true), float(g_skin.title.cell / g_skin.title.fine), true};
         if (!g_skin.buttons.glyphs.empty())
-            g_buttons = {AddBitmapFont(g_skin.buttons, false), float(g_skin.buttons.cell), true};
+            g_buttons = {AddBitmapFont(g_skin.buttons, false), float(g_skin.buttons.cell / g_skin.buttons.fine), true};
+        if (g_skin.text.fine > 1) io.Fonts->TexDesiredWidth = 4096;
         io.Fonts->Build();
         FillGlyphs();
         g_skin = MenuSkin{.a = g_skin.a, .b = g_skin.b, .x = g_skin.x, .y = g_skin.y, .updown = g_skin.updown,
@@ -866,14 +1265,18 @@ void SetupMenuFonts() {
 }
 
 void DrawMenu(double fps) {
-    if (!MenuOpen()) {
-        if (g_dirty) Save(), g_dirty = false;  // written once the menu closes
-        g_capture = -1;
+    std::lock_guard lock(g_lock);
+    g_fps = fps;
+    if (!Shown()) {
+        // written once the menu closes, or a moment after the last change in the game's own menu
+        if (g_dirty && (g_was_open || ImGui::GetTime() - g_changed > 1)) Save(), g_dirty = false;
+        if (!g_grab) g_capture = -1;
         g_was_open = false;
         return;
     }
     bool fresh = !g_was_open;
     g_was_open = true;
+    g_grab = false;
     ImGuiIO& io = ImGui::GetIO();
     io.MouseDrawCursor = false;
     if (fresh) g_clicks_off = true, g_opened_at = ImGui::GetTime();

@@ -61,10 +61,14 @@ void Pace() {
     std::this_thread::sleep_until(next);
 }
 
-// no settings menu on the phone: the pause menu's OPTIONS opens the game's own page (src/retail/pause_settings.cpp)
+// no settings menu on the phone: the pause menu's OPTIONS opens the game's own page (src/retail/options_page.cpp)
 bool MenuOpen() { return false; }
 void ToggleMenu() {}
-void OpenMenuFromGame() {}
-bool TakeGameOptionsPass() { return true; }
+bool GamePages() { return false; }
+std::vector<PageLine> GamePageLines(int, bool) { return {}; }
+void GamePageStep(int, int, int) {}
+void GamePageTick() {}
+void GamePageLeave() {}
+std::string MenuText(const char* english) { return english; }
 
 }  // namespace app

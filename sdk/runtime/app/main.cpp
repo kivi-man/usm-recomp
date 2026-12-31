@@ -5,6 +5,8 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <cstdlib>
+#include <cstdio>
 #include <windows.h>
 #include <dbghelp.h>
 #include <timeapi.h>
@@ -19,6 +21,8 @@
 #include <backends/imgui_impl_win32.h>
 
 #include "app/app.h"
+#include "app/perf.h"
+#include "app/recorder.h"
 #include "core/agent.h"
 #include "core/input.h"
 #include "core/log.h"
@@ -80,9 +84,13 @@ void DumpThreads() {
 
 // window thread only
 void ApplyNow() {
-    // usm-recomp agent mode: a 640x480 window far off screen, never activated, no display mode change
+    // usm-recomp agent mode: a 640x480 window (USM_AGENT_SIZE=WxH: that) far off screen, never activated, no display
+    // mode change
     if (agent::On()) {
         RECT r{0, 0, 640, 480};
+        int aw = 0, ah = 0;
+        if (const char* e = std::getenv("USM_AGENT_SIZE"); e && std::sscanf(e, "%dx%d", &aw, &ah) == 2 && aw > 0 && ah > 0)
+            r.right = aw, r.bottom = ah;
         AdjustWindowRect(&r, WS_POPUP, FALSE);
         SetWindowPos(g_hwnd, HWND_BOTTOM, -20000, -20000, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_FRAMECHANGED);
         return;
@@ -139,6 +147,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_KEYDOWN:
             if (wp == VK_F3) DumpThreads();
             if (wp == VK_F1 && !(lp & 0x40000000)) ToggleMenu();  // usm-recomp: the settings menu (not on key repeat)
+            if (wp == VK_F2 && !(lp & 0x40000000)) StepPerformanceDisplay();
             return 0;
         case WM_ACTIVATE:
             if (LOWORD(wp) == WA_INACTIVE) {
@@ -212,16 +221,26 @@ std::recursive_mutex& UiLock() {
 void ApplyDisplay() { PostMessageW(g_hwnd, kApplyDisplay, 0, 0); }
 void OpenGameWindow(bool apply) { SendMessageW(g_hwnd, kOpenWindow, apply, 0); }
 
-// the game's logic runs 30 frames a second: a frame is shown at most every 1/30 s, slept to
+// a frame is shown at most every 1/30 s (the console's rate) or as the setting says, slept to. Only the game's own loop
+// measures its time (src/retail/frame_wait.cpp): its movies and loading screens count on 30, and keep it
 void Pace() {
     using clock = std::chrono::steady_clock;
-    constexpr auto kPeriod = std::chrono::nanoseconds(1000000000ull / 30);
+    double fps = 30;
+    const bool game = g_game_frame.exchange(false);
+    if (game) {
+        fps = Get().frame_rate ? Get().frame_rate : kMostFrames;
+        if (agent::On() && agent::Knob("fps") > 0) fps = agent::Knob("fps");
+    }
+    fps = recorder::Rate(game, fps);
+    const auto kPeriod = std::chrono::nanoseconds(int64_t(1e9 / fps));
+    g_paced = true;
     static clock::time_point next = clock::now();
     auto now = clock::now();
     next += kPeriod;
     if (next < now - kPeriod) next = now;
     while (clock::now() + std::chrono::milliseconds(2) < next) Sleep(1);
     while (clock::now() < next) std::this_thread::yield();
+    perf::Frame(fps, uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - now).count()));
 }
 
 }  // namespace app
@@ -240,7 +259,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     // usm-recomp test aid: USM_TIMESCALE=x runs the guest's clock x times as fast (measures clock-paced loading)
     if (const char* ts = std::getenv("USM_TIMESCALE")) kernel::g_time_scale = std::clamp(std::atof(ts), 0.01, 16.0);
     // usm-recomp: the settings' game language (XC_LANGUAGE), read by the title at boot
-    if (app::Get().language) kernel::g_language = app::Get().language;
+    if (app::Get().language) kernel::g_language = app::Get().language == app::kTurkish ? 1 : app::Get().language;
     if (app::kGame.init) app::kGame.init();
     if (relaunched && !logx::kVerbose) LOGR("Relaunched: %s", IMAGE_XBE);
     else app::LogSystem();
@@ -283,6 +302,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     input::Init();
     input::AttachWindow(app::g_hwnd);
     if (app::kGame.window) app::kGame.window(app::g_hwnd);
+    kernel::g_before_exit = app::recorder::Close;  // a recording under way gets its end
     std::wstring hdd = app::Instance() > 1 ? L"hdd" + std::to_wstring(app::Instance()) : L"hdd";
     if (app::Instance())
         SetWindowTextW(app::g_hwnd, (std::wstring(app::kGame.title) + L" [" + std::to_wstring(app::Instance()) + L"]").c_str());

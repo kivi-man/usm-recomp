@@ -7,7 +7,7 @@
 //   font +0x24 nglTexture (+0x10 width, +0x14 height, +0x30 the D3DTexture), +0x28 the characters (0x1C bytes each:
 //   x, y, gw, gh, gx, gy, advance), +0x30 cell height, +0x38 first character, +0x3C how many,
 //   +0x4C their texture coordinates (4 floats each: left, top, right, bottom)
-// For another device the node is drawn with the font's texture and coordinates pointed at an atlas made here, three
+// For another device the node is drawn with the font's texture and coordinates pointed at an atlas made here, six
 // times as fine, and put back after. Sizes and advances stay the game's, so no text moves, and nothing the game owns
 // changes. Characters without a picture of their own there (the d-pad on a PlayStation controller) keep the game's.
 #include <algorithm>
@@ -16,6 +16,7 @@
 
 #include "core/button_art.h"
 #include "core/log.h"
+#include "game_texts.h"
 #include "gpu/texture.h"
 #include "kernel/kernel.h"
 
@@ -25,7 +26,7 @@ namespace {
 
 using namespace kernel;
 
-constexpr uint32_t kW = 1024, kH = 512, kSlot = 128, kScale = 3;
+constexpr uint32_t kW = 2048, kH = 1024, kSlot = 256, kScale = 6;
 
 struct Set {
     uint32_t texture = 0;  // nglTexture, 0 until made
@@ -100,7 +101,7 @@ bool Make(Set& s, input::Device device, uint32_t font) {
         float uv[4] = {0, 0, 0, 0};  // the space: nothing
         const int slots = gw > 40 ? 2 : 1;
         if (i > 0 && gw > 0 && gh > 0 && gw < 80 && gh < 42 && slot + slots <= int(kW / kSlot * (kH / kSlot))) {
-            const int x = slot % int(kW / kSlot) * int(kSlot) + 12, y = slot / int(kW / kSlot) * int(kSlot) + 12;
+            const int x = slot % int(kW / kSlot) * int(kSlot) + 24, y = slot / int(kW / kSlot) * int(kSlot) + 24;
             slot += slots;
             if (!button_art::Draw(device, button_art::kFirst + i, px, kW, kH, x, y, kScale))
                 Enlarge(game, w, h, gx, gy, gw, gh, px, x, y);
@@ -110,23 +111,23 @@ bool Make(Set& s, input::Device device, uint32_t font) {
         }
         std::memcpy(HostPtr(s.coords + uint32_t(i) * 16), uv, 16);
     }
-    // A8R8G8B8 in Morton order: 9 bits of x and y in turn, then x's last
+    // A8R8G8B8 in Morton order: 10 bits of x and y in turn, then x's last
     auto spread = [](uint32_t v) {
         uint32_t r = 0;
-        for (uint32_t b = 0; b < 9; b++) r |= (v >> b & 1) << (2 * b);
+        for (uint32_t b = 0; b < 10; b++) r |= (v >> b & 1) << (2 * b);
         return r;
     };
     uint32_t* out = static_cast<uint32_t*>(HostPtr(s.data));
     for (uint32_t y = 0; y < kH; y++)
         for (uint32_t x = 0; x < kW; x++) {
             const uint32_t p = px[size_t(y) * kW + x];
-            out[spread(x) | spread(y) << 1 | (x >> 9) << 18] =
+            out[spread(x) | spread(y) << 1 | (x >> 10) << 20] =
                 (p & 0xFF00FF00) | (p & 0xFF) << 16 | (p >> 16 & 0xFF);
         }
     // the game's header and texture with this one's data, format and size
     std::memcpy(HostPtr(s.header), HostPtr(game_header), 0x14);
     W32(s.header + 4, mem::PhysicalFromVirtual(s.data));
-    W32(s.header + 12, (R32(game_header + 12) & 0xFF) | 0x06 << 8 | 1 << 16 | 10 << 20 | 9 << 24);
+    W32(s.header + 12, (R32(game_header + 12) & 0xFF) | 0x06 << 8 | 1 << 16 | 11 << 20 | 10 << 24);
     W32(s.header + 16, 0);
     std::memcpy(HostPtr(s.texture), HostPtr(texture), 0x74);
     W32(s.texture + 0x10, kW);
@@ -143,7 +144,21 @@ bool Make(Set& s, input::Device device, uint32_t font) {
 X86_EXTERN_FUNC(__imp__sub_00311400);
 X86_FUNC(sub_00311400) {  // nglStringNode::Render, this in ecx
     const uint32_t font = R32(ctx.ecx + 0x10);
-    if (!ButtonFont(font)) return __imp__sub_00311400(ctx, base);
+    if (!ButtonFont(font)) {
+        const uint32_t node = ctx.ecx;
+        auto draw = [&]() {
+            const X86Context kept = ctx;
+            __imp__sub_00311400(ctx, base);
+            ctx = kept;
+        };
+        if (!game_texts::Title(node, draw)) {
+            game_texts::Marks(node, false, draw);
+            draw();
+            game_texts::Marks(node, true, draw);
+        }
+        ctx.esp += 4;  // its ret
+        return;
+    }
     const input::Device device = input::Pictures();
     static int shown = -1;
     if (shown != int(device)) {

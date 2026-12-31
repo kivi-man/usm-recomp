@@ -18,6 +18,7 @@ void Frame(uint32_t frame);
 void Pad(int port, input::Pad& p);
 // mouse counts from "mouse DX DY SECS" since the last call (input::TakeMouseLook in agent mode)
 bool MouseLook(float& dx, float& dy);
+bool GoalsKey();  // "goals" since the last call
 // the pointer from "cursor X Y" (game grid), "click [left|right] [SECS]", "wheel N": false before any cursor
 // command. Downs and wheel are running totals.
 bool Pointer(float& x, float& y, uint32_t& moves, uint32_t& left_downs, uint32_t& right_downs, bool& left_held,
@@ -32,6 +33,10 @@ std::string TracePath();
 const char* Skip();
 // free numeric knobs commands can set ("set name value"), read by debug code; 0 when unset
 double Knob(const char* name);
+// knob "lag 1": how long a "press" takes to the screen. The menus' code calls LagChanged when the highlight is drawn
+// elsewhere, the renderer LagShown after each present (its count from 1): a line in agent/out.txt
+void LagChanged();
+void LagShown(uint32_t present);
 // a line into agent/out.txt
 void Out(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 

@@ -13,11 +13,13 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <future>
 #include <filesystem>
 #include <mutex>
 #include <optional>
@@ -29,13 +31,24 @@
 #include <backends/imgui_impl_win32.h>
 
 #include "app/app.h"
+#include "app/films_hd.h"
+#include "app/perf.h"
+#include "app/photo.h"
+#include "app/recorder.h"
+#include "app/story_moments.h"
 #include "core/agent.h"
 #include "core/diag.h"
 #include "core/log.h"
 #include "gpu/backend.h"
 #include "gpu/ext.h"
+#include "gpu/photo_hlsl.h"
+#include "gpu/record_hlsl.h"
 #include "gpu/shaders.h"
+#include "gpu/painted_suit.h"
+#include "gpu/suit_damage.h"
+#include "gpu/unmasked.h"
 #include "gpu/texture.h"
+#include "gpu/ui_pack.h"
 #include "gpu/vertex.h"
 #include "kernel/kernel.h"
 
@@ -322,6 +335,13 @@ struct Tex {
     uint64_t frame = 0;
     uint64_t palette = 0;  // hash of the colours a P8 texture was decoded with
     uint8_t flags = 0;  // Extension::Decoded's
+    ComPtr<ID3D12Resource> fine;  // drawn in its place: the same picture from the 4K interface pack (ui_pack.h)
+    uint32_t fine_levels = 0;
+    uint64_t fine_hash = 0;       // the 2K texture pack's picture for it (ui_pack::FindWorld), 0 none
+    ComPtr<ID3D12Resource> height;  // its height map (ui_pack::FindHeight)
+    uint32_t height_levels = 0;
+    uint64_t height_hash = 0;
+    float height_depth = 0;       // in tile widths
 };
 
 struct PsoKey {
@@ -383,6 +403,12 @@ struct DrawTextures {
     ID3D12Resource* res[4];
     bool rt[4] = {};            // stage samples a render target
     float k[4] = {1, 1, 1, 1};  // Extension::Sample's k
+    bool fine[4] = {};          // stage samples a picture of the 4K interface pack
+    // the height map of the stage flagged kTexHeight
+    ID3D12Resource* height = nullptr;
+    uint32_t height_levels = 0;
+    float height_depth = 0;
+    const int* rows = nullptr;  // PositionRows of the draw's vertex program, null without: no height map then
     float wide[4] = {};         // host texels per console texel of a target read into a smaller one, 0 otherwise
 };
 
@@ -392,6 +418,9 @@ struct DrawShaders {
     bool quad = false;
     bool fixed_transform = false;  // fixed function on untransformed vertices: the shader reads matrices and lights
     FixedKey fk;
+    suit_damage::Part suit = suit_damage::kNone;  // Spider-Man's torn suit
+    const painted_suit::Section* paint = nullptr;  // a suit painted by the player
+    const unmasked::Head* bare = nullptr;          // a part of Peter's head, his mask off
     uint64_t vkey = 0;
     uint64_t vh = 0;
     uint64_t pkey = 0;
@@ -412,6 +441,10 @@ public:
     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
                uint32_t stencil) override;
     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override;
+    void FarCity(const State& s, const far_city::View& v) override;
+    void Sea(const State& s, const sea::View& v) override;
+    void Fire(const State& s, const night_fire::View& v) override;
+    void Rooms(const State& s, const rooms::View& v) override;
     void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects, uint32_t dst_points) override;
     void Present(const Surface& front) override;
     void Sync(uint32_t data, uint32_t size) override;
@@ -507,6 +540,47 @@ private:
     bool CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key);
     void UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint8_t* p, const uint32_t* colours,
                        bool same);
+    void LoadFineTexture(Tex& tx, const TextureDesc& d, const uint8_t* p, const uint32_t* colours);
+    void DrawSuit(const State& s, const Assembled& a, const PixelKey& pk, DrawShaders sh, PsoKey k, DrawTextures& stages, int section);
+    std::vector<ComPtr<ID3D12Resource>> suit_face_;
+    void PaintStages(const painted_suit::Section& section, DrawTextures& stages);
+    void DrawBareHead(const State& s, const Assembled& a, const PixelKey& pk, DrawShaders sh, PsoKey k, DrawTextures& stages, const uint8_t* bones, bool pictured);
+    std::vector<ComPtr<ID3D12Resource>> bare_pictures_;
+    const painted_suit::Suit* paint_ = nullptr;  // worn now, and its pictures
+    int paint_whose_ = 0;                        // 0 the player's, 1 the other one's (painted_suit::Other)
+    uint32_t paint_made_[2] = {};
+    std::vector<ComPtr<ID3D12Resource>> paint_pictures_[2];
+    ComPtr<ID3D12Resource> CreatePicture(const ui_pack::Picture& pic, DXGI_FORMAT fmt);
+    ID3D12Resource* FilmPicture(const TextureDesc& d);
+    ComPtr<ID3D12Resource> film_;  // the upscaled film's picture (app/films_hd.h)
+    std::shared_ptr<const films_hd::Picture> film_shown_;
+    void TakeWorldTexture(Tex& tx);
+    void CheckVideoMemory();
+    void ReportDebugLayer();
+    bool lost_ = false;
+    far_city::Drawer far_;
+    rooms::Drawer rooms_;        // where the city's shadows do not fall
+    night_fire::Drawer fire_;    // another's fire in the street
+    story_stage::Drawer stage_;  // the story moments' sky and grave
+    sea::Drawer sea_;
+    ComPtr<ID3D12QueryHeap> sea_queries_;
+    ComPtr<ID3D12Resource> sea_times_;
+    ComPtr<ID3D12QueryHeap> far_queries_;
+    ComPtr<ID3D12Resource> far_times_;
+    // the card's time on each frame's lists, for the performance display
+    void TimeBegin();
+    void TimeEnd();
+    void TimeCollect();
+    static constexpr uint32_t kTimes = 32;  // lists timed in a frame
+    ComPtr<ID3D12QueryHeap> time_queries_;
+    ComPtr<ID3D12Resource> time_buffer_;
+    const uint64_t* time_map_ = nullptr;
+    uint32_t times_[kFrames] = {};
+    bool timing_ = false;
+    ComPtr<IDXGIAdapter3> memory_;  // for its video memory budget
+    bool fine_room_ = true;         // room for more 2K textures
+    uint64_t fine_frame_ = 0;       // the frame fine_bytes_ counts
+    uint64_t fine_bytes_ = 0;       // 2K textures uploaded in it
     void UploadTextureLevel(Tex& tx, uint32_t f, uint32_t l, const std::vector<uint8_t>& px, uint32_t pitch);
     void EnsurePixelShader(const PixelKey& pk, DrawShaders& sh);
     void BuildPipelineKey(const State& s, const Assembled& a, uint64_t vh, uint64_t ph, PsoKey& k);
@@ -516,6 +590,7 @@ private:
     void ExpandPoints(D3D12_GRAPHICS_PIPELINE_STATE_DESC& d);
     float TargetScale() const;  // host pixels per console pixel of the bound target
     float RenderTargetShift(const State& s, const DrawShaders& sh) const;
+    void FillHeightConstants(const State& s, const DrawTextures& stages, GuestExtent size, DrawConstants& c) const;
     void UploadConstants(const State& s, const DrawShaders& sh, const PsoKey& k, const DrawTextures& stages,
                          GuestExtent size, DrawConstants& c);
     void FillTextureConstants(const State& s, const DrawShaders& sh, const DrawTextures& stages, DrawConstants& c);
@@ -540,7 +615,7 @@ private:
     float SamplesPerPixel() const;
     void DeliverReports();
     // shaders by source hash: Compile returns the bytecode and sets hash
-    ID3DBlob* Compile(const std::string& src, const char* entry, const char* profile, uint64_t& hash);
+    ID3DBlob* Compile(const std::string& src, const char* entry, const char* profile, uint64_t& hash, bool quick = false);  // quick: at once, for the driver to make better
     // Blit's pipeline
     ID3D12PipelineState* EnsureBlitPipeline(DXGI_FORMAT rtv, bool over = false);
     D3D12_GRAPHICS_PIPELINE_STATE_DESC FullScreenPipelineDesc(ID3DBlob* vs, ID3DBlob* ps, DXGI_FORMAT rtv) const;
@@ -560,6 +635,11 @@ private:
     void ResizeSwap();
     void UploadGammaRamp();
     void DrawFrame(Target* t, uint32_t bi);
+    void Record(Target& t);
+    app::recorder::Picture record_;  // the video's picture of this frame, null when it has none
+    uint32_t record_view_ = ~0u;
+    static void RecordTarget(const ImDrawList* list, const ImDrawCmd* cmd);
+    ImDrawList* RecordWords(ImDrawList* from, int count);
     void BlitFrame(Target& t);
     void RenderUi();
     void ReleaseOldTextures();
@@ -597,6 +677,16 @@ private:
     uint64_t SizedTargetKey(uint32_t data, bool depth, uint32_t gw, uint32_t gh) const;
     bool TargetStale(uint32_t data) const;
     void ReleaseTarget(std::unordered_map<uint64_t, Target>::iterator it);
+    void PassWith(const char* hlsl, const char* entry, DXGI_FORMAT rtv, D3D12_CPU_DESCRIPTOR_HANDLE rh, uint32_t w,
+                  uint32_t h, ID3D12Resource* const src[3], const DXGI_FORMAT fmt[3], const float* p, uint32_t constants,
+                  float blend);
+    // the photo mode's own pictures: depth of field and its second pass, the glow twice, the finished one
+    enum { kPhotoDof, kPhotoFill, kPhotoGlow, kPhotoGlow2, kPhotoOut, kPhotoSteps };
+    Target photo_[kPhotoSteps];
+    Target* PhotoStep(int i, uint32_t w, uint32_t h);
+    void DropPhoto();
+    Target* PhotoPicture(Target& t, uint32_t w, uint32_t h, bool whole);
+    Target* Photo(Target* t);
     bool CreateTargetResource(Target& t, const Surface& s);
     bool CreateTargetView(Target& t);
     // UploadTarget, then its step
@@ -658,6 +748,10 @@ private:
     std::vector<uint32_t> free_dsv_;
     ComPtr<ID3D12RootSignature> root_;
     std::unordered_map<uint64_t, ComPtr<ID3DBlob>> blobs_;
+    std::unordered_map<uint64_t, std::future<ComPtr<ID3DBlob>>> warm_;  // being made ahead of time, and what was asked for
+    std::unordered_set<uint64_t> rehearsed_;
+    void Rehearse(const State& s, const Assembled& a, const PixelKey& pk, DrawShaders sh, bool pictured, bool head, bool lens);
+    std::unordered_map<uint64_t, std::array<int, 3>> position_rows_;  // vertex program keys to PositionRows
     std::unordered_map<uint64_t, uint64_t> shader_src_;  // vertex and pixel program keys to source hash
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> psos_;
     std::unordered_map<uint64_t, uint32_t> samplers_;
@@ -755,10 +849,48 @@ bool D3D12Backend::Init(uint32_t width, uint32_t height) {
     return true;
 }
 
+// once, why the card stopped; with XBE_D3D12_DEBUG set also the debug layer's messages and what the card was doing
+void D3D12Backend::ReportDebugLayer() {
+    if (lost_) return;
+    ComPtr<ID3D12InfoQueue> q;
+    if (SUCCEEDED(dev_.As(&q))) {
+        for (UINT64 i = 0, n = std::min<UINT64>(q->GetNumStoredMessages(), 20); i < n; i++) {
+            SIZE_T size = 0;
+            q->GetMessage(i, nullptr, &size);
+            std::vector<uint8_t> b(size);
+            auto* m = reinterpret_cast<D3D12_MESSAGE*>(b.data());
+            if (SUCCEEDED(q->GetMessage(i, m, &size)) && m->Severity <= D3D12_MESSAGE_SEVERITY_WARNING) LOGW("d3d12: %s", m->pDescription);
+        }
+        q->ClearStoredMessages();
+    }
+    const HRESULT why = dev_->GetDeviceRemovedReason();
+    if (SUCCEEDED(why)) return;
+    lost_ = true;
+    LOGE("d3d12: the card stopped, 0x%08X, frame %llu", unsigned(why), static_cast<unsigned long long>(presents_));
+    ComPtr<ID3D12DeviceRemovedExtendedData> dred;
+    if (FAILED(dev_.As(&dred))) return;
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT crumbs{};
+    if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&crumbs)))
+        for (auto* n = crumbs.pHeadAutoBreadcrumbNode; n; n = n->pNext) {
+            const UINT at = n->pLastBreadcrumbValue ? *n->pLastBreadcrumbValue : 0;
+            if (at == n->BreadcrumbCount) continue;
+            std::string ops;
+            for (UINT i = at > 6 ? at - 6 : 0; i < std::min(at + 7, n->BreadcrumbCount); i++) ops += (i == at ? " [" : " ") + std::to_string(int(n->pCommandHistory[i])) + (i == at ? "]" : "");
+            LOGE("d3d12: list stopped at %u of %u:%s", at, n->BreadcrumbCount, ops.c_str());
+        }
+    D3D12_DRED_PAGE_FAULT_OUTPUT fault{};
+    if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&fault)) && fault.PageFaultVA) LOGE("d3d12: page fault at 0x%llX", static_cast<unsigned long long>(fault.PageFaultVA));
+}
+
 bool D3D12Backend::CreateDevice() {
     if (GetEnvironmentVariableW(L"XBE_D3D12_DEBUG", nullptr, 0)) {
         ComPtr<ID3D12Debug> dbg;
         if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dbg)))) dbg->EnableDebugLayer();
+        ComPtr<ID3D12DeviceRemovedExtendedDataSettings> dred;
+        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dred)))) {
+            dred->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            dred->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+        }
     }
     if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory_)))) return false;
     // dedicated GPU first on hybrid laptops
@@ -839,10 +971,10 @@ void D3D12Backend::CreateHeaps() {
 bool D3D12Backend::CreateRootSignature() {
     D3D12_DESCRIPTOR_RANGE ranges[2] = {};
     ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    ranges[0].NumDescriptors = 4;
+    ranges[0].NumDescriptors = 5;  // the four stages, then the height map
     ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
     ranges[1].NumDescriptors = 4;
-    D3D12_ROOT_PARAMETER params[4] = {};
+    D3D12_ROOT_PARAMETER params[5] = {};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     params[0].Descriptor.ShaderRegister = 0;
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
@@ -853,8 +985,11 @@ bool D3D12Backend::CreateRootSignature() {
         params[2 + i].DescriptorTable.pDescriptorRanges = &ranges[i];
         params[2 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     }
+    params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;  // suit_damage::Constants, bound for its draws alone
+    params[4].Descriptor.ShaderRegister = 2;
+    params[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     D3D12_ROOT_SIGNATURE_DESC rsd{};
-    rsd.NumParameters = 4;
+    rsd.NumParameters = 5;
     rsd.pParameters = params;
     rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
     ComPtr<ID3DBlob> rs;
@@ -902,7 +1037,49 @@ void D3D12Backend::Begin() {
     bound_rt_ = bound_ds_ = nullptr;
 }
 
+// the list just begun, timed while the display is up
+void D3D12Backend::TimeBegin() {
+    const uint32_t f = uint32_t(frame_ % kFrames);
+    timing_ = false;
+    if (!app::perf::Mode() || times_[f] >= kTimes) return;
+    if (!time_map_) {
+        D3D12_QUERY_HEAP_DESC qd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, kFrames * kTimes * 2, 0};
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC bd = BufferDesc(kFrames * kTimes * 16);
+        void* p = nullptr;
+        if (FAILED(dev_->CreateQueryHeap(&qd, IID_PPV_ARGS(&time_queries_))) ||
+            FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&time_buffer_))) ||
+            FAILED(time_buffer_->Map(0, nullptr, &p)))
+            return;
+        time_map_ = static_cast<const uint64_t*>(p);
+    }
+    cl_->EndQuery(time_queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (f * kTimes + times_[f]) * 2);
+    timing_ = true;
+}
+
+void D3D12Backend::TimeEnd() {
+    if (!timing_) return;
+    const uint32_t f = uint32_t(frame_ % kFrames), i = (f * kTimes + times_[f]++) * 2;
+    cl_->EndQuery(time_queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, i + 1);
+    cl_->ResolveQueryData(time_queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, i, 2, time_buffer_.Get(), i * 8);
+    timing_ = false;
+}
+
+// the lists of the frame that had this place before: done by now
+void D3D12Backend::TimeCollect() {
+    const uint32_t f = uint32_t(frame_ % kFrames);
+    if (!times_[f]) return;
+    UINT64 hz = 0, ticks = 0;
+    for (uint32_t i = 0; i < times_[f]; i++) {
+        const uint64_t* t = time_map_ + (f * kTimes + i) * 2;
+        if (t[1] > t[0]) ticks += t[1] - t[0];
+    }
+    times_[f] = 0;
+    if (SUCCEEDED(queue_->GetTimestampFrequency(&hz)) && hz) g_perf_gpu_ns += uint64_t(double(ticks) * 1e9 / double(hz));
+}
+
 void D3D12Backend::Submit(bool wait) {
+    TimeEnd();
     cl_->Close();
     ID3D12CommandList* lists[] = {cl_.Get()};
     queue_->ExecuteCommandLists(1, lists);
@@ -917,14 +1094,17 @@ void D3D12Backend::Submit(bool wait) {
         f.srv = 0;
         cl_->Reset(f.alloc.Get(), nullptr);
         Begin();
+        TimeBegin();
     }
 }
 
 void D3D12Backend::Flush() { Submit(true); }
 
 void D3D12Backend::WaitFence(uint64_t value) {
+    const auto t = PerfClock::now();
     fence_->SetEventOnCompletion(value, event_);
     WaitForSingleObject(event_, INFINITE);
+    g_perf_card_wait_ns += uint64_t(PerfMs(t) * 1e6);
 }
 
 void D3D12Backend::SetFullViewport(uint32_t w, uint32_t h) {
@@ -1119,6 +1299,7 @@ bool D3D12Backend::BindTargets(const State& s) {
     if (ds) {
         Transition(ds->res.Get(), ds->state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         ds->drawn = true;
+        ds->z_draws++;
     }
     if (rt != bound_rt_ || ds != bound_ds_) {
         D3D12_CPU_DESCRIPTOR_HANDLE rh = rt ? Cpu(rtv_heap_.Get(), rt->view, rtv_inc_) : D3D12_CPU_DESCRIPTOR_HANDLE{};
@@ -1327,19 +1508,25 @@ void D3D12Backend::Blit(ID3D12Resource* src, DXGI_FORMAT fmt, const float uvrect
     DrawFullScreen(EnsureBlitPipeline(o.rtv, o.over), cb.gpu, slot, si);
 }
 
-ID3DBlob* D3D12Backend::Compile(const std::string& src, const char* entry, const char* profile, uint64_t& hash) {
+ID3DBlob* D3D12Backend::Compile(const std::string& src, const char* entry, const char* profile, uint64_t& hash, bool quick) {
     // one source can hold several entry points
     uint64_t profile_seed = Hash(profile, std::strlen(profile));
     uint64_t entry_seed = Hash(entry, std::strlen(entry), profile_seed);
     hash = Hash(src.data(), src.size(), entry_seed);
     auto it = blobs_.find(hash);
     if (it != blobs_.end()) return it->second.Get();
+    if (auto made = warm_.find(hash); made != warm_.end()) {  // Rehearse asked for it
+        ComPtr<ID3DBlob> code = made->second.get();
+        warm_.erase(made);
+        if (code) return (blobs_[hash] = code).Get();
+    }
+    const auto begun = PerfClock::now();
     ComPtr<ID3DBlob> code;
     ComPtr<ID3DBlob> err;
     PerfScope perf_compile{g_perf.compile};
     g_perf.shaders++;
     HRESULT hr = D3DCompile(src.data(), src.size(), nullptr, nullptr, nullptr, entry, profile,
-                            D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &code, &err);
+                            quick ? D3DCOMPILE_SKIP_OPTIMIZATION : D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &code, &err);
     if (FAILED(hr)) {
         LOGE("d3d12: %s compile failed: %s", profile, err ? static_cast<const char*>(err->GetBufferPointer()) : "?");
         LOGE("%s", src.c_str());
@@ -1347,6 +1534,7 @@ ID3DBlob* D3D12Backend::Compile(const std::string& src, const char* entry, const
         return nullptr;
     }
     blobs_[hash] = code;
+    if (agent::On() && agent::Knob("firelog")) agent::Out("shader %s %u bytes in %.0f ms", profile, unsigned(src.size()), PerfMs(begun));
     return code.Get();
 }
 
@@ -1416,6 +1604,12 @@ ID3D12PipelineState* D3D12Backend::EnsurePassPipeline(const char* hlsl, const ch
 void D3D12Backend::Pass(const char* hlsl, const char* entry, DXGI_FORMAT rtv, D3D12_CPU_DESCRIPTOR_HANDLE rh,
                         uint32_t w, uint32_t h, ID3D12Resource* const src[3], const DXGI_FORMAT fmt[3],
                         const float p[8], float blend) {
+    PassWith(hlsl, entry, rtv, rh, w, h, src, fmt, p, 8, blend);
+}
+
+void D3D12Backend::PassWith(const char* hlsl, const char* entry, DXGI_FORMAT rtv, D3D12_CPU_DESCRIPTOR_HANDLE rh,
+                            uint32_t w, uint32_t h, ID3D12Resource* const src[3], const DXGI_FORMAT fmt[3],
+                            const float* p, uint32_t constants, float blend) {
     ID3D12PipelineState* pso = EnsurePassPipeline(hlsl, entry, rtv, blend);
     if (!pso) return;
     uint32_t slot = AllocSrvSlots(4);
@@ -1428,7 +1622,7 @@ void D3D12Backend::Pass(const char* hlsl, const char* entry, DXGI_FORMAT rtv, D3
         dev_->CreateShaderResourceView(i < 3 ? src[i] : nullptr, &sv, Cpu(srv_heap_.Get(), slot + i, srv_inc_));
     }
     Alloc cb = Upload(256, 256);
-    std::memcpy(cb.cpu, p, 8 * sizeof(float));
+    std::memcpy(cb.cpu, p, constants * sizeof(float));
     cl_->OMSetRenderTargets(1, &rh, FALSE, nullptr);
     SetFullViewport(w, h);
     if (blend >= 0) {
@@ -1611,6 +1805,8 @@ bool SameTexture(const Tex& tx, const TextureDesc& d) {
 bool D3D12Backend::CreateTexture(Tex& tx, const TextureDesc& d, const FormatInfo& fi, uint64_t key) {
     g_perf.newtex++;
     if (tx.res) CurrentFrame().garbage.push_back(tx.res);
+    if (tx.fine) CurrentFrame().garbage.push_back(tx.fine);
+    if (tx.height) CurrentFrame().garbage.push_back(tx.height);
     tx = Tex{};
     tx.d = d;
     tx.fmt = HostFormat(fi.host);
@@ -1690,6 +1886,144 @@ void D3D12Backend::UploadTexture(Tex& tx, const TextureDesc& d, const FormatInfo
         }
     }
     Transition(tx.res.Get(), st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+}
+
+// the 4K interface pack's picture for a texture whose bytes are new, if it has one
+void D3D12Backend::LoadFineTexture(Tex& tx, const TextureDesc& d, const uint8_t* p, const uint32_t* colours) {
+    if (tx.fine) CurrentFrame().garbage.push_back(std::move(tx.fine));
+    if (tx.height) CurrentFrame().garbage.push_back(std::move(tx.height));
+    tx.fine = tx.height = nullptr;
+    tx.fine_hash = tx.height_hash = 0;
+    if (agent::On() && agent::Knob("uilog") > 1 && !d.cube && d.depth <= 1) {  // every texture as it comes, to a file
+        std::vector<uint8_t> all;
+        uint32_t row = 0;
+        DecodeLevel(d, 0, 0, p, colours, all, row);
+        ui_pack::Dump(d, all, row);
+    }
+    const bool ui = app::Get().ui_4k && ui_pack::Available(), world = app::Get().tex_2k && ui_pack::WorldAvailable();
+    const bool deep = app::Get().pom && ui_pack::HeightAvailable();
+    if (!(ui || world || deep) || d.cube || d.depth > 1 || d.linear) return;
+    std::vector<uint8_t> px;
+    uint32_t pitch = 0;
+    DecodeLevel(d, 0, 0, p, colours, px, pitch);
+    ui_pack::Picture pic;
+    if (ui && ui_pack::Find(d, px, pic)) {
+        tx.fine = CreatePicture(pic, DXGI_FORMAT_BC7_UNORM);
+        tx.fine_levels = pic.levels;
+        return;
+    }
+    if (deep) tx.height_hash = ui_pack::FindHeight(d, px, tx.height_depth);
+    if (world) tx.fine_hash = ui_pack::FindWorld(d, px);
+}
+
+// a 2K texture once its file is read; until then the game's own is drawn
+void D3D12Backend::TakeWorldTexture(Tex& tx) {
+    constexpr uint64_t kPerFrame = 12ull << 20;  // the upload ring is 64 MB, and a frame must not wait for copies
+    if (!fine_room_) return;
+    if (fine_frame_ != presents_) fine_frame_ = presents_, fine_bytes_ = 0;
+    auto take = [&](uint64_t& hash, ComPtr<ID3D12Resource>& to, uint32_t& levels, bool (*read)(uint64_t, ui_pack::Picture&), DXGI_FORMAT fmt) {
+        ui_pack::Picture pic;
+        if (!hash || to || fine_bytes_ >= kPerFrame || !read(hash, pic)) return;
+        fine_bytes_ += pic.data.size();
+        if (pic.levels) to = CreatePicture(pic, fmt);
+        levels = pic.levels;
+        if (!to) hash = 0;
+    };
+    take(tx.fine_hash, tx.fine, tx.fine_levels, ui_pack::TakeWorld, DXGI_FORMAT_BC7_UNORM);
+    take(tx.height_hash, tx.height, tx.height_levels, ui_pack::TakeHeight, DXGI_FORMAT_BC4_UNORM);
+}
+
+void D3D12Backend::CheckVideoMemory() {
+    if (!memory_) {
+        ComPtr<IDXGIFactory4> f;
+        if (FAILED(factory_.As(&f)) || FAILED(f->EnumAdapterByLuid(dev_->GetAdapterLuid(), IID_PPV_ARGS(&memory_)))) return;
+    }
+    DXGI_QUERY_VIDEO_MEMORY_INFO v{};
+    if (FAILED(memory_->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &v))) return;
+    const uint64_t spare = std::max<uint64_t>(v.Budget / 8, 256ull << 20);
+    const bool room = v.CurrentUsage + spare < v.Budget;
+    if (room != fine_room_) LOGI("tex_2k: %s (video memory %llu of %llu MB)", room ? "room again" : "no room for more",
+                                 static_cast<unsigned long long>(v.CurrentUsage >> 20),
+                                 static_cast<unsigned long long>(v.Budget >> 20));
+    fine_room_ = room;
+}
+
+// null when there is no memory for it
+ComPtr<ID3D12Resource> D3D12Backend::CreatePicture(const ui_pack::Picture& pic, DXGI_FORMAT fmt) {
+    D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC td{};
+    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    td.Width = pic.width;
+    td.Height = pic.height;
+    td.DepthOrArraySize = 1;
+    td.MipLevels = UINT16(pic.levels);
+    td.Format = fmt;
+    td.SampleDesc.Count = 1;
+    ComPtr<ID3D12Resource> r;
+    if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                             IID_PPV_ARGS(&r))))
+        return nullptr;
+    const uint8_t* src = pic.data.data();
+    for (uint32_t l = 0; l < pic.levels; l++) {
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp;
+        UINT rows;
+        UINT64 row_size, bytes;
+        dev_->GetCopyableFootprints(&td, l, 1, 0, &fp, &rows, &row_size, &bytes);
+        Alloc a = Upload(bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+        for (UINT y = 0; y < rows; y++, src += row_size) std::memcpy(a.cpu + size_t(y) * fp.Footprint.RowPitch, src, size_t(row_size));
+        fp.Offset = a.off;
+        D3D12_TEXTURE_COPY_LOCATION dl{r.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        dl.SubresourceIndex = l;
+        D3D12_TEXTURE_COPY_LOCATION sl{a.res, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+        sl.PlacedFootprint = fp;
+        cl_->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
+    }
+    D3D12_RESOURCE_STATES st = D3D12_RESOURCE_STATE_COPY_DEST;
+    Transition(r.Get(), st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    return r;
+}
+
+// a film's frame (YUY2) from the upscaled film, null: the game's own
+ID3D12Resource* D3D12Backend::FilmPicture(const TextureDesc& d) {
+    auto p = films_hd::For(d.data);
+    if (!p || p == film_shown_) return p ? film_.Get() : nullptr;
+    if (agent::On() && agent::Knob("filmlog") > 0)
+        films_hd::Compare(*p, static_cast<const uint8_t*>(kernel::HostPtr(d.data)), d.width, d.height, d.pitch);
+    D3D12_RESOURCE_STATES st = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    if (film_ && (!film_shown_ || film_shown_->width != p->width || film_shown_->height != p->height)) {
+        CurrentFrame().garbage.push_back(std::move(film_));
+        film_ = nullptr;
+    }
+    D3D12_RESOURCE_DESC td{};
+    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    td.Width = p->width;
+    td.Height = p->height;
+    td.DepthOrArraySize = td.MipLevels = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    if (!film_) {
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+        st = D3D12_RESOURCE_STATE_COPY_DEST;
+        film_shown_ = nullptr;
+        if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, st, nullptr, IID_PPV_ARGS(&film_)))) return nullptr;
+    }
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp;
+    UINT64 bytes;
+    dev_->GetCopyableFootprints(&td, 0, 1, 0, &fp, nullptr, nullptr, &bytes);
+    Alloc a = Upload(bytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+    for (size_t y = 0; y < p->height; y++)
+        std::memcpy(a.cpu + y * fp.Footprint.RowPitch, &p->bgra[y * p->width * 4], size_t(p->width) * 4);
+    fp.Offset = a.off;
+    Transition(film_.Get(), st, D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_TEXTURE_COPY_LOCATION dl{film_.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    dl.SubresourceIndex = 0;
+    D3D12_TEXTURE_COPY_LOCATION sl{a.res, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    sl.PlacedFootprint = fp;
+    cl_->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
+    st = D3D12_RESOURCE_STATE_COPY_DEST;
+    Transition(film_.Get(), st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    film_shown_ = std::move(p);
+    return film_.Get();
 }
 
 void FillTextureView(const Tex& tx, const TextureDesc& d, D3D12_SHADER_RESOURCE_VIEW_DESC& sv) {
@@ -1783,6 +2117,11 @@ static void AgentDumpP8(const TextureDesc& d, const uint8_t* p, const StagePalet
 ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi,
                                                DrawTextures& stages) {
     TexInfo& info = stages.info[stage];
+    if (d.format == 0x24 && d.linear && !stage && films_hd::Playing())
+        if (ID3D12Resource* film = FilmPicture(d)) {  // its view is as BindTexture set it: BGRA8, one level
+            stages.fine[stage] = true;                // (smooth, whatever the game asks for)
+            return film;
+        }
     StagePalette palette;
     ReadStagePalette(s, stage, d, palette);
     const uint64_t key = uint64_t(palette.va) << 32 | d.data;
@@ -1799,7 +2138,8 @@ ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const 
         // usm-recomp: a linear texture is what the CPU writes every frame (movie frames, YUY2): the samples can all
         // fall on its unchanged black parts, so its bytes are hashed whole
         uint64_t sig = (d.linear && total <= (8u << 20) ? Hash(p, total, total) : MemSig(d.data, total)) ^
-                       DirtyEpoch(d.data) ^ palette.hash;
+                       DirtyEpoch(d.data) ^ palette.hash ^ (app::Get().ui_4k ? 0x9E3779B97F4A7C15ull : 0) ^
+                       (app::Get().tex_2k ? 0xC2B2AE3D27D4EB4Full : 0) ^ (app::Get().pom ? 0x165667B19E3779F9ull : 0);
         g_perf.sig += PerfMs(perf_t);
         if (sig != tx.sig || !same) {
             PerfScope perf_up{g_perf.texup};
@@ -1807,12 +2147,26 @@ ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const 
             g_perf.texup_bytes += total;
             tx.sig = sig;
             UploadTexture(tx, d, fi, p, palette.va ? palette.colours : nullptr, same);
+            LoadFineTexture(tx, d, p, palette.va ? palette.colours : nullptr);
         }
+        if ((tx.fine_hash && !tx.fine) || (tx.height_hash && !tx.height)) TakeWorldTexture(tx);
     }
     if (agent::On()) AgentDumpP8(d, static_cast<const uint8_t*>(kernel::HostPtr(d.data)), palette);
     FillTextureView(tx, d, stages.sv[stage]);
     if (fi.depth) info.shadow = ShadowDepthKind(d.format);
     if (ext_) ext_->Sampled(d, nullptr, tx.flags, info);
+    if (tx.height && stages.rows && !stages.height && !(agent::On() && agent::Knob("pomoff") > 0)) {
+        info.flags |= kTexHeight;
+        stages.height = tx.height.Get();
+        stages.height_levels = tx.height_levels;
+        stages.height_depth = tx.height_depth;
+    }
+    if (tx.fine) {
+        stages.fine[stage] = true;
+        stages.sv[stage].Format = DXGI_FORMAT_BC7_UNORM;
+        stages.sv[stage].Texture2D.MipLevels = tx.fine_levels;
+        return tx.fine.Get();
+    }
     return tx.res.Get();
 }
 
@@ -1822,6 +2176,7 @@ ID3D12Resource* D3D12Backend::BindTexture(const State& s, int stage, DrawTexture
     info = {};
     sv = {};
     stages.rt[stage] = false;
+    stages.fine[stage] = false;
     stages.k[stage] = 1;
     stages.wide[stage] = 0;
     sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
@@ -1879,6 +2234,11 @@ D3D12_SAMPLER_DESC StageSampler(const State& s, int i, const DrawTextures& stage
     sd.MinLOD = float(t[kTssMaxMipLevel]);
     sd.MaxLOD = mip ? D3D12_FLOAT32_MAX : sd.MinLOD;
     Color(t[kTssBorderColor], sd.BorderColor);
+    if (stages.fine[i]) {  // smaller on the screen than in the pack: its mip levels, whatever the game asks of its one
+        if (sd.Filter != D3D12_FILTER_ANISOTROPIC) sd.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.MipLODBias = sd.MinLOD = 0;
+        sd.MaxLOD = D3D12_FLOAT32_MAX;
+    }
     if (stages.info[i].shadow) {
         // the console tests texel OP r, D3D12 tests r OP texel
         static const uint8_t swap[8] = {0, 4, 2, 6, 1, 5, 3, 7};
@@ -1934,6 +2294,9 @@ void EnsureProgramHash(const State& s) {
 // vertex shader cache key salts
 constexpr uint64_t kDeclarationSalt = 0x10000;    // fixed function seed, above the 16 bit register mask
 constexpr uint64_t kPretransformedSalt = 0x5A5A;  // screen space fixed function vertices, apart from untransformed
+constexpr uint64_t kSuitSalt = 0x5D175D170000;    // the torn suit's variant
+constexpr uint64_t kPaintSalt = 0x9A1D7ED50000;   // the painted suit's
+constexpr uint64_t kBareSalt = 0xBA4EFACE0000;    // Peter's head, times its part
 constexpr uint64_t kQuadSalt = 0xC3C30000;        // the QuadHlsl variant, apart from the plain shader
 
 uint64_t VertexKey(const State& s, const Assembled& a, const DrawShaders& sh) {
@@ -1942,10 +2305,17 @@ uint64_t VertexKey(const State& s, const Assembled& a, const DrawShaders& sh) {
     if (!sh.prog && a.pretransformed) vkey ^= kPretransformedSalt;
     if (sh.quad) vkey ^= kQuadSalt;
     if (!sh.prog) vkey = Hash(&sh.fk, sizeof(sh.fk), vkey);
+    if (sh.suit) vkey ^= kSuitSalt;
+    if (sh.paint) vkey ^= kPaintSalt;
     return vkey;
 }
 
 std::string VertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh) {
+    if (sh.suit || sh.paint) {
+        std::string hlsl = VertexProgramHlsl(s.vs->program, a.regs, a.decode);
+        if (sh.suit) hlsl = suit_damage::Vertex(std::move(hlsl));
+        return sh.paint ? painted_suit::Vertex(std::move(hlsl)) : hlsl;
+    }
     if (sh.prog) return VertexProgramHlsl(s.vs->program, a.regs, a.decode);
     return FixedVertexHlsl(a.regs, a.pretransformed, a.decode, sh.fk);
 }
@@ -1982,7 +2352,8 @@ void D3D12Backend::EnsureVertexShader(const State& s, const Assembled& a, DrawSh
         return;
     }
     std::string src = VertexHlsl(s, a, sh);
-    sh.vs_code = Compile(sh.quad ? QuadHlsl(std::move(src)) : src, "main", "vs_5_0", sh.vh);
+    if (std::array<int, 3> rows{}; sh.prog && !sh.quad && PositionRows(src, rows.data())) position_rows_[sh.vkey] = rows;
+    sh.vs_code = Compile(sh.quad ? QuadHlsl(std::move(src)) : src, "main", "vs_5_0", sh.vh, sh.suit || (sh.prog && night_fire::Expected()));
     shader_src_[sh.vkey] = sh.vh;
 }
 
@@ -2007,8 +2378,49 @@ void D3D12Backend::EnsurePixelShader(const PixelKey& pk, DrawShaders& sh) {
         sh.ph = pit->second;
         return;
     }
-    sh.ps_code = Compile(PixelHlsl(pk), "main", "ps_5_0", sh.ph);
+    std::string hlsl = PixelHlsl(pk);
+    if (sh.suit) hlsl = suit_damage::Pixel(std::move(hlsl), sh.suit);
+    if (sh.paint) hlsl = painted_suit::Pixel(std::move(hlsl));
+    if (sh.bare) hlsl = unmasked::Pixel(std::move(hlsl), *sh.bare);
+    sh.ps_code = Compile(hlsl, "main", "ps_5_0", sh.ph);
     shader_src_[sh.pkey ^ kPixelKeySalt] = sh.ph;
+}
+
+// Peter's head has shaders of its own for each part, together more than a second to make: ahead of time, on other threads, when
+// a moment of the story is near in which his mask is off
+void D3D12Backend::Rehearse(const State& s, const Assembled& a, const PixelKey& pk, DrawShaders sh, bool pictured, bool head, bool lens) {
+    if (!unmasked::Available()) return;
+    auto ask = [&](const std::string& src, const char* profile) {
+        const uint64_t hash = Hash(src.data(), src.size(), Hash("main", 4, Hash(profile, std::strlen(profile))));
+        if (blobs_.count(hash) || warm_.count(hash)) return;
+        warm_[hash] = std::async(std::launch::async, [src, profile] {
+            ComPtr<ID3DBlob> code, err;
+            D3DCompile(src.data(), src.size(), nullptr, nullptr, nullptr, "main", profile, D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &code, &err);
+            return code;
+        });
+    };
+    sh.suit = suit_damage::kNone, sh.paint = nullptr, sh.bare = nullptr;
+    if (!rehearsed_.insert(Hash(&pk, sizeof(pk), VertexKey(s, a, sh) + pictured * 2 + head)).second) return;
+    if (agent::On() && agent::Knob("firelog")) agent::Out("rehearse: head %d, pictured %d, modes %X", head, pictured, unsigned(pk.tex_modes));
+    ask(VertexHlsl(s, a, sh), "vs_5_0");
+    if (pictured) {  // and the torn suit's, had it been switched off
+        const suit_damage::Part suit = lens ? suit_damage::kLens : suit_damage::kBody;
+        sh.suit = suit;
+        ask(VertexHlsl(s, a, sh), "vs_5_0");
+        for (const suit_damage::Part part : {suit, suit == suit_damage::kLens ? suit_damage::kFace : suit_damage::kCloth}) ask(suit_damage::Pixel(PixelHlsl(pk), part), "ps_5_0");
+    }
+    if (!head) return;
+    if (!pictured) return ask(PixelHlsl(pk), "ps_5_0");
+    bare_pictures_.resize(unmasked::Pictures());
+    for (size_t i = 0; i < unmasked::Heads(); i++) {
+        const unmasked::Head& h = unmasked::HeadAt(i);
+        ask(unmasked::Pixel(PixelHlsl(pk), h), "ps_5_0");
+        for (const uint32_t use : {h.picture, h.sphere}) {
+            bool bc7 = false;
+            const ui_pack::Picture& p = unmasked::PictureAt(use, bc7);
+            if (!bare_pictures_[use]) bare_pictures_[use] = CreatePicture(p, bc7 ? DXGI_FORMAT_BC7_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM);
+        }
+    }
 }
 
 void KeyBlend(const State& s, PsoKey& k) {
@@ -2282,6 +2694,29 @@ void FillLightConstants(const State& s, const FixedKey& fk, DrawConstants& c) {
     }
 }
 
+// The program's rows hold the view's axes: x's is the image plane's scale times the view's x axis plus the screen's
+// centre times its z axis, w's the z axis itself, so both numbers come back out
+void D3D12Backend::FillHeightConstants(const State& s, const DrawTextures& stages, GuestExtent size, DrawConstants& c) const {
+    const auto& w = s.vsc[size_t(stages.rows[2])];
+    const float ww = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
+    for (int i = 0; i < 2 && ww > 0; i++) {
+        const auto& r = s.vsc[size_t(stages.rows[i])];
+        const float centre = (r[0] * w[0] + r[1] * w[1] + r[2] * w[2]) / ww;
+        float scale = 0;
+        for (size_t k = 0; k < 3; k++) scale += (r[k] - centre * w[k]) * (r[k] - centre * w[k]);
+        scale = std::sqrt(scale / ww);
+        c.pomview[i] = scale > 0 ? 1 / scale : 0;
+        c.pomview[2 + i] = scale > 0 ? centre / scale : 0;
+    }
+    // agent knobs: "set pomdepth X" and "set pomlight X" times the depth and the relief's light (-1 for none)
+    auto times = [](const char* knob) { double v = agent::On() ? agent::Knob(knob) : 0; return v ? float(std::max(v, 0.0)) : 1.0f; };
+    c.pomset[0] = stages.height_depth * times("pomdepth");
+    c.pomset[1] = 0.45f * times("pomlight");
+    const Target* t = bound_rt_ ? bound_rt_ : bound_ds_;
+    c.pomset[2] = c.surf[0] / float(t->w);
+    c.pomset[3] = c.surf[1] / float(t->h);
+}
+
 void D3D12Backend::UploadConstants(const State& s, const DrawShaders& sh, const PsoKey& k, const DrawTextures& stages,
                                    GuestExtent size, DrawConstants& c) {
     Alloc vc = Upload(sizeof(s.vsc), 256);
@@ -2294,6 +2729,7 @@ void D3D12Backend::UploadConstants(const State& s, const DrawShaders& sh, const 
     FillCombinerConstants(s, c);
     if (ext_) ext_->Constants(reinterpret_cast<float(*)[4]>(vc.cpu), c.ext, bound_rt_, k.blend ? k.src : 1);
     FillTextureConstants(s, sh, stages, c);
+    if (stages.height || (sh.suit && stages.rows)) FillHeightConstants(s, stages, size, c);
     if (sh.fixed_transform) {
         FillTransformConstants(s, size, c);
         FillLightConstants(s, sh.fk, c);
@@ -2411,7 +2847,13 @@ bool UnitTexcoords(const Assembled& a) {
 
 // a stage without a texture gets a null view of its kind; the samplers read the views after
 void D3D12Backend::SetTextureViewsAndSamplers(const State& s, const Assembled& a, DrawTextures& stages) {
-    uint32_t slot = AllocSrvSlots(4);
+    uint32_t slot = AllocSrvSlots(5);
+    D3D12_SHADER_RESOURCE_VIEW_DESC hv{};
+    hv.Format = DXGI_FORMAT_BC4_UNORM;
+    hv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    hv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    hv.Texture2D.MipLevels = stages.height ? stages.height_levels : 1;
+    dev_->CreateShaderResourceView(stages.height, &hv, Cpu(srv_heap_.Get(), slot + 4, srv_inc_));
     for (int i = 0; i < 4; i++) {
         D3D12_SHADER_RESOURCE_VIEW_DESC& sv = stages.sv[i];
         if (!stages.res[i]) {
@@ -2585,16 +3027,56 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
 
     // vertex shader
     DrawShaders sh = ClassifyShaders(s, a, count);
+    int suit_section = 0;
+    uint32_t paint_worn = 0;
+    // somebody else in the hero's model: a suit of their own and nothing of what the hero's has been through. c9 of their
+    // shaders gives how far from the camera
+    const painted_suit::Suit* other = sh.prog && !sh.quad && bound_rt_ ? painted_suit::Other(a, s.vsc[9][3]) : nullptr;
+    if (!other && sh.prog && !sh.quad && bound_rt_ && (app::Get().suit_damage || suit_damage::Staged())) sh.suit = suit_damage::Identify(a, suit_section);
+    paint_whose_ = other ? 1 : 0;
+    if (other) paint_ = other, paint_worn = 1, sh.paint = painted_suit::Find(*other, a);
+    else if (sh.prog && !sh.quad && bound_rt_ && (paint_ = painted_suit::Worn(paint_worn))) sh.paint = painted_suit::Find(*paint_, a);
+    if (sh.paint && sh.paint->index.size() == 3) sh.suit = suit_damage::kNone;  // no mask: no broken lens with an eye behind it
+    unmasked::Match bare;  // which part of Spider-Man's normal suit it is, his mask off
+    if (!other && sh.prog && !sh.quad && bound_rt_) bare = unmasked::Find(a);
+    if (bare.part == unmasked::Part::Lens && sh.paint && sh.paint->index.size() == 3) unmasked::Bare();
+    const bool soon = bare.part != unmasked::Part::None && !unmasked::Off() && night_fire::Expected(), head = bare.part == unmasked::Part::Collar, lens = bare.part == unmasked::Part::Lens;
+    if (!unmasked::Off()) bare = {};
+    if (bare.part == unmasked::Part::Lens) return;
     if (sh.prog) EnsureProgramHash(s);
     sh.vkey = VertexKey(s, a, sh);
     EnsureVertexShader(s, a, sh);
 
     // stage textures, then the pixel shader made for them
     DrawTextures stages;
+    if (auto it = position_rows_.find(sh.vkey); it != position_rows_.end()) stages.rows = it->second.data();
     if (!BindStageTexturesAndTargets(s, stages)) return;
     PixelKey pk = MakePixelKey(s, stages.info);
     pk.quad = sh.quad;
-    sh.pkey = Hash(&pk, sizeof(pk));
+    // the suit's outline pass has no picture: only its shape is the painted suit's (it may be another model's)
+    const painted_suit::Section* shape = sh.paint;
+    const bool pictured = pk.programmable && pk.tex[0].kind == kTex2D && (pk.tex_modes & 0x1F) == 1;
+    if (soon) {
+        Rehearse(s, a, pk, sh, pictured, head, lens);
+        // by night the game gives him one colour of light in place of the day's, made for each point of him
+        if (PixelKey night = pk; pictured && pk.rgb_in[0] == 0xC4C80000 && pk.rgb_out[0] == 0x100C0) night.rgb_in[0] = 0xC1C80000, night.rgb_out[0] = 0xC0, Rehearse(s, a, night, sh, pictured, head, lens);
+    }
+    if ((sh.suit || sh.paint) && !pictured) {
+        sh.suit = suit_damage::kNone;
+        sh.paint = nullptr;
+        sh.vkey = VertexKey(s, a, sh);
+        EnsureVertexShader(s, a, sh);
+    }
+    if (sh.paint) {
+        if (paint_made_[paint_whose_] != paint_worn) {  // another suit: the old pictures go once the frames that use them are done
+            for (auto& r : paint_pictures_[paint_whose_])
+                if (r) CurrentFrame().garbage.push_back(r);
+            paint_pictures_[paint_whose_].assign(paint_->pictures.size(), nullptr);
+            paint_made_[paint_whose_] = paint_worn;
+        }
+        PaintStages(*sh.paint, stages);
+    }
+    sh.pkey = Hash(&pk, sizeof(pk)) + sh.suit * kSuitSalt + (sh.paint ? kPaintSalt : 0);
     EnsurePixelShader(pk, sh);
     if (!sh.vs_code || !sh.ps_code) return;
 
@@ -2624,8 +3106,248 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
 
     // geometry, counted while the title runs a visibility test
     uint32_t query = BeginCountedDraw(s);
-    DrawGeometry(a);
+    if (sh.suit) {
+        Alloc cb = Upload(sizeof(suit_damage::Constants), 256);
+        std::memcpy(cb.cpu, &suit_damage::Uniforms(), sizeof(suit_damage::Constants));
+        cl_->SetGraphicsRootConstantBufferView(4, cb.gpu);
+    }
+    if (shape) painted_suit::Swap(*shape, a);
+    const bool left = bare.part == unmasked::Part::None ||
+                      unmasked::Cut(a, shape ? uint64_t(paint_worn) << 8 | uint64_t(shape - paint_->sections.data() + 1) : 0);
+    if (left) DrawGeometry(a);
     EndCountedDraw(query);
+    if (sh.suit) DrawSuit(s, a, pk, sh, k, stages, suit_section);
+    if (bare.part == unmasked::Part::Collar) DrawBareHead(s, a, pk, sh, k, stages, bare.bones, pictured);
+}
+
+// Peter's head on the cut suit, with the bones, constants and state of the red cloth's draw
+void D3D12Backend::DrawBareHead(const State& s, const Assembled& a, const PixelKey& pk, DrawShaders sh, PsoKey k, DrawTextures& stages,
+                                const uint8_t* bones, bool pictured) {
+    sh.suit = suit_damage::kNone, sh.paint = nullptr;
+    sh.vkey = VertexKey(s, a, sh);
+    EnsureVertexShader(s, a, sh);
+    k.vs = sh.vh;
+    const bool shadow = bound_rt_ && bound_rt_->gw <= 512;  // the small picture it is made from wants all of him
+    bare_pictures_.resize(unmasked::Pictures());
+    for (size_t i = 0; i < unmasked::Heads(); i++) {
+        const unmasked::Head& h = unmasked::HeadAt(i);
+        if (!pictured && !shadow && !h.outline) continue;
+        sh.bare = pictured ? &h : nullptr;
+        sh.pkey = Hash(&pk, sizeof(pk)) + (pictured ? kBareSalt * (i + 1) : 0);
+        EnsurePixelShader(pk, sh);
+        if (!sh.vs_code || !sh.ps_code) return;
+        k.ps = sh.ph;
+        ID3D12PipelineState* pso = EnsurePipeline(k, sh.vs_code, sh.ps_code);
+        if (!pso) return;
+        Assembled more;
+        unmasked::HeadDraw(a, i, bones, more);
+        if (pictured) {
+            const uint32_t use[2] = {h.picture, h.sphere};
+            for (int j = 0; j < 2; j++) {
+                bool bc7 = false;
+                const ui_pack::Picture& p = unmasked::PictureAt(use[j], bc7);
+                const DXGI_FORMAT fmt = bc7 ? DXGI_FORMAT_BC7_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+                ComPtr<ID3D12Resource>& r = bare_pictures_[use[j]];
+                if (!r) r = CreatePicture(p, fmt);
+                if (!r) return;
+                stages.res[j] = r.Get();
+                stages.sv[j].Format = fmt;
+                stages.sv[j].ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                stages.sv[j].Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                stages.sv[j].Texture2D = {0, p.levels, 0, 0};
+            }
+            SetTextureViewsAndSamplers(s, more, stages);
+        }
+        cl_->SetPipelineState(pso);
+        DrawGeometry(more);
+    }
+}
+
+// the painted suit's pictures in stage 0 in place of the game's; its finish and the round shadings in stages 2 and 3, which the suits' materials do not use
+void D3D12Backend::PaintStages(const painted_suit::Section& section, DrawTextures& stages) {
+    const uint32_t use[4] = {section.picture, 0, section.finish, uint32_t(paint_->pictures.size() - 1)};
+    for (int i = 0; i < 4; i++) {
+        if (i == 1) continue;  // the game's own round shading
+        const ui_pack::Picture& p = paint_->pictures[use[i]];
+        ComPtr<ID3D12Resource>& r = paint_pictures_[paint_whose_][use[i]];
+        if (!r) r = CreatePicture(p, DXGI_FORMAT_BC7_UNORM);
+        if (!r) continue;
+        stages.res[i] = r.Get();
+        stages.sv[i].Format = DXGI_FORMAT_BC7_UNORM;
+        stages.sv[i].ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        stages.sv[i].Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        stages.sv[i].Texture2D = {0, p.levels, 0, 0};
+    }
+}
+
+// the cloth that stands off the torn suit, or Peter's face behind the broken lens: with the bones, constants and state of
+// the draw they belong to
+void D3D12Backend::DrawSuit(const State& s, const Assembled& a, const PixelKey& pk, DrawShaders sh, PsoKey k, DrawTextures& stages,
+                            int section) {
+    const bool face = sh.suit == suit_damage::kLens;
+    if (!face && sh.paint) return;  // the loose cloth has the game's texture coordinates, not the painted suit's
+    const uint64_t plain = sh.pkey - sh.suit * kSuitSalt;
+    sh.suit = face ? suit_damage::kFace : suit_damage::kCloth;
+    sh.pkey = plain + sh.suit * kSuitSalt;
+    EnsurePixelShader(pk, sh);  // before there is anything to draw: made while the game loads, not at the first blow
+    if (!sh.ps_code) return;
+    k.ps = sh.ph;
+    ID3D12PipelineState* pso = EnsurePipeline(k, sh.vs_code, sh.ps_code);
+    if (!pso) return;
+    Assembled more;
+    const size_t parts = face ? suit_damage::FaceParts() : 1;
+    for (size_t i = 0; i < parts; i++) {
+        if (!(face ? suit_damage::Face(a, i, more) : suit_damage::Cloth(a, section, more))) continue;
+        if (unmasked::Off()) unmasked::CutLoose(more);
+        if (!more.draw_count) continue;
+        cl_->SetPipelineState(pso);
+        if (face) {
+            if (suit_face_.size() <= i) suit_face_.resize(i + 1);
+            if (!suit_face_[i]) {
+                const suit_damage::Picture& p = suit_damage::FacePicture(i);
+                suit_face_[i] = CreatePicture({p.width, p.height, 1, {p.rgba.begin(), p.rgba.end()}}, DXGI_FORMAT_R8G8B8A8_UNORM);
+            }
+            stages.res[0] = suit_face_[i].Get();
+            stages.sv[0].Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            stages.sv[0].Texture2D.MipLevels = 1;
+            SetTextureViewsAndSamplers(s, more, stages);
+        }
+        DrawGeometry(more);
+    }
+}
+
+void D3D12Backend::FarCity(const State& s, const far_city::View& v) {
+    State f = s;  // the title may have the depth test off just now
+    f.rs[kRsZEnable] = 1;
+    if (!BindTargets(f) || !bound_rt_ || !bound_ds_) return;
+    GuestExtent size;
+    SurfaceSize(s.rt, size.w, size.h);
+    const float surf[3] = {float(size.w) / float(s.aa_x), float(size.h) / float(s.aa_y), 1.0f / s.zscale};
+    SetViewportScissor(s, size.w);
+    const bool log = agent::On() && agent::Knob("farlog");  // its size and what it costs, twice a second or so
+    if (log && !far_times_) {
+        D3D12_QUERY_HEAP_DESC qd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2, 0};
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC bd = BufferDesc(16);
+        dev_->CreateQueryHeap(&qd, IID_PPV_ARGS(&far_queries_));
+        dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&far_times_));
+    }
+    if (log) cl_->EndQuery(far_queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+    const auto begun = PerfClock::now();
+    stage_.Prepare(dev_.Get(), bound_rt_->fmt);
+    fire_.Prepare(dev_.Get(), bound_rt_->fmt);
+    if (sea::Ready()) sea_.Prepare(dev_.Get(), bound_rt_->fmt);
+    if (v.stage.kind) stage_.Draw(dev_.Get(), cl_.Get(), v.stage, v.m, surf, bound_rt_->fmt);
+    if (v.stage.city) far_.Draw(dev_.Get(), cl_.Get(), v, surf, bound_rt_->fmt, CurrentFrame().garbage);
+    const double cpu = PerfMs(begun);
+    if (log) {
+        cl_->EndQuery(far_queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+        cl_->ResolveQueryData(far_queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, far_times_.Get(), 0);
+        if (uint64_t* t = nullptr; presents_ % 15 == 0 && SUCCEEDED(far_times_->Map(0, nullptr, reinterpret_cast<void**>(&t)))) {
+            UINT64 hz = 1;
+            queue_->GetTimestampFrequency(&hz);  // an earlier frame's times
+            agent::Out("far city: %u triangles, %u objects, %u of %u cars, %u replaced districts, cpu %.2f ms, gpu %.2f ms", far_.drawn, far_.objects, far_.moving, v.moving,
+                       v.variants, cpu, double(t[1] - t[0]) * 1000 / double(hz));
+            far_times_->Unmap(0, nullptr);
+        }
+    }
+    Begin();
+}
+
+void D3D12Backend::Sea(const State& s, const sea::View& v) {
+    State f = s;
+    f.rs[kRsZEnable] = 1;
+    if (!BindTargets(f) || !bound_rt_ || !bound_ds_) return;
+    GuestExtent size;
+    SurfaceSize(s.rt, size.w, size.h);
+    const float surf[3] = {float(size.w) / float(s.aa_x), float(size.h) / float(s.aa_y), 1.0f / s.zscale};
+    SetViewportScissor(s, size.w);
+    const bool log = agent::On() && agent::Knob("sealog");  // what it costs, twice a second or so
+    if (log && !sea_times_) {
+        D3D12_QUERY_HEAP_DESC qd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2, 0};
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC bd = BufferDesc(16);
+        dev_->CreateQueryHeap(&qd, IID_PPV_ARGS(&sea_queries_));
+        dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&sea_times_));
+    }
+    if (log) cl_->EndQuery(sea_queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+    const auto begun = PerfClock::now();
+    const Alloc a = Upload(sea::Drawer::kConstants);
+    sea_.Draw(dev_.Get(), cl_.Get(), v, surf, float(bound_rt_->h), bound_rt_->fmt, a.cpu, a.gpu, CurrentFrame().garbage);
+    const double cpu = PerfMs(begun);
+    if (log) {
+        cl_->EndQuery(sea_queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+        cl_->ResolveQueryData(sea_queries_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, sea_times_.Get(), 0);
+        if (uint64_t* t = nullptr; presents_ % 15 == 0 && SUCCEEDED(sea_times_->Map(0, nullptr, reinterpret_cast<void**>(&t)))) {
+            UINT64 hz = 1;
+            queue_->GetTimestampFrequency(&hz);  // an earlier frame's times
+            agent::Out("sea: %ux%u, cpu %.3f ms, gpu %.3f ms", bound_rt_->w, bound_rt_->h, cpu, double(t[1] - t[0]) * 1000 / double(hz));
+            sea_times_->Unmap(0, nullptr);
+        }
+    }
+    Begin();
+}
+
+void D3D12Backend::Fire(const State& s, const night_fire::View& v) {
+    State f = s;
+    f.rs[kRsZEnable] = 1;
+    if (!BindTargets(f) || !bound_rt_ || !bound_ds_) return;
+    GuestExtent size;
+    SurfaceSize(s.rt, size.w, size.h);
+    const float surf[3] = {float(size.w) / float(s.aa_x), float(size.h) / float(s.aa_y), 1.0f / s.zscale};
+    SetViewportScissor(s, size.w);
+    const Alloc a = Upload(night_fire::Drawer::kConstants);
+    const bool filled = fire_.Fill(v, surf, a.cpu, bound_rt_->fmt);
+    if (agent::On() && agent::Knob("firelog") && presents_ % 15 == 0)
+        agent::Out("fire: %d, %ux%u, format %d, at %.1f %.1f %.1f, %u boxes, m %g %g %g %g / %g %g %g %g", filled, bound_rt_->w, bound_rt_->h, int(bound_rt_->fmt), v.at[0], v.at[1], v.at[2], v.boxes, v.m[8], v.m[9], v.m[10], v.m[11], v.m[12], v.m[13], v.m[14], v.m[15]);
+    if (!filled) return;
+    const float pixels[2] = {float(bound_rt_->w), float(bound_rt_->h)};
+    std::memcpy(a.cpu + night_fire::Drawer::kSizeAt, pixels, sizeof pixels);
+    fire_.Solid(cl_.Get(), a.gpu, v.boxes);
+    // the picture and its depth to be read, then the same targets again
+    Target &rt = *bound_rt_, &ds = *bound_ds_;
+    ID3D12Resource *colour = Feedback(rt), *depth = Feedback(ds);
+    bound_rt_ = bound_ds_ = nullptr;
+    if (colour && depth && BindTargets(f)) {
+        const uint32_t slot = AllocSrvSlots(2);
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sv.Texture2D.MipLevels = 1;
+        sv.Format = rt.fmt;
+        dev_->CreateShaderResourceView(colour, &sv, Cpu(srv_heap_.Get(), slot, srv_inc_));
+        sv.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        dev_->CreateShaderResourceView(depth, &sv, Cpu(srv_heap_.Get(), slot + 1, srv_inc_));
+        fire_.Rest(cl_.Get(), a.gpu, Gpu(srv_heap_.Get(), slot, srv_inc_));
+    }
+    Begin();
+}
+
+void D3D12Backend::Rooms(const State& s, const rooms::View& v) {
+    State f = s;
+    f.rs[kRsZEnable] = 1;
+    if (!BindTargets(f) || !bound_rt_ || !bound_ds_) return;
+    GuestExtent size;
+    SurfaceSize(s.rt, size.w, size.h);
+    const float surf[3] = {float(size.w) / float(s.aa_x), float(size.h) / float(s.aa_y), 1.0f / s.zscale};
+    const float pixels[2] = {float(bound_rt_->w), float(bound_rt_->h)};
+    const Alloc a = Upload(rooms::Drawer::kConstants);
+    if (!rooms_.Fill(dev_.Get(), v, surf, pixels, a.cpu, bound_rt_->fmt)) return;
+    Target& ds = *bound_ds_;
+    ID3D12Resource* depth = Feedback(ds);
+    bound_rt_ = bound_ds_ = nullptr;
+    if (depth && BindTargets(f)) {
+        SetViewportScissor(s, size.w);
+        const uint32_t slot = AllocSrvSlots(1);
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sv.Texture2D.MipLevels = 1;
+        sv.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        dev_->CreateShaderResourceView(depth, &sv, Cpu(srv_heap_.Get(), slot, srv_inc_));
+        rooms_.Draw(cl_.Get(), a.gpu, Gpu(srv_heap_.Get(), slot, srv_inc_));
+    }
+    Begin();
 }
 
 // a guest rect scaled to the target and clamped to it
@@ -2649,6 +3371,12 @@ void D3D12Backend::ClearTarget(Target& t, const State& s, const ClearArgs& c, st
         rs.push_back(ScaledRect(t, int(v.x), int(v.y), int(v.x + v.w), int(v.y + v.h)));
     }
     if (t.depth) {
+        // the photo mode reads the world's depth once the frame is over, the game clears it before: kept from the clear
+        // with the most drawn before it
+        if (c.flags & kClearZ) {
+            if (app::photo::On() && t.z_draws > t.z_kept && Feedback(t)) t.z_kept = t.z_draws;
+            t.z_draws = 0;
+        }
         Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         D3D12_CLEAR_FLAGS cf = D3D12_CLEAR_FLAGS(((c.flags & kClearZ) ? D3D12_CLEAR_FLAG_DEPTH : 0) |
                                                  ((c.flags & kClearStencil) ? D3D12_CLEAR_FLAG_STENCIL : 0));
@@ -2941,6 +3669,143 @@ void D3D12Backend::UploadGammaRamp() {
     cl_->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
 }
 
+// ---- the photo mode (app/photo.h) ----
+
+void D3D12Backend::DropPhoto() {
+    for (Target& t : photo_) {
+        if (!t.res) continue;
+        free_rtv_.push_back(t.view);
+        CurrentFrame().garbage.push_back(t.res);
+        t = {};
+    }
+}
+
+Target* D3D12Backend::PhotoStep(int i, uint32_t w, uint32_t h) {
+    Target& t = photo_[i];
+    if (!t.res || t.w != w || t.h != h) {
+        if (t.res) {
+            free_rtv_.push_back(t.view);
+            CurrentFrame().garbage.push_back(t.res);
+        }
+        t = {};
+        if (free_rtv_.empty()) return nullptr;
+        t.w = t.gw = w, t.h = t.gh = h;
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC td = Texture2DDesc(kBgra, w, h);
+        td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        D3D12_CLEAR_VALUE cv{};
+        cv.Format = kBgra;
+        t.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, t.state, &cv, IID_PPV_ARGS(&t.res)))) {
+            t = {};
+            return nullptr;
+        }
+        t.view = free_rtv_.back();
+        free_rtv_.pop_back();
+        dev_->CreateRenderTargetView(t.res.Get(), nullptr, Cpu(rtv_heap_.Get(), t.view, rtv_inc_));
+    }
+    Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    return &t;
+}
+
+// t as the tools make it, w x h; null: as it is, or no memory. whole: the screen's preview, else the cropped photo
+Target* D3D12Backend::PhotoPicture(Target& t, uint32_t w, uint32_t h, bool whole) {
+    app::photo::Look k = app::photo::GetLook(app::Widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f);
+    if (whole && app::photo::Plain(k)) return nullptr;
+    // the world's depth: the frame's own depth target, as big as the picture
+    Target* z = nullptr;
+    for (auto& [key, d] : targets_)
+        if (d.depth && d.w == t.w && d.h == t.h && !TargetStale(d.data) && (!z || target_used_[d.data] > target_used_[z->data])) z = &d;
+    if (static double said = 0; agent::On() && agent::Knob("photolog") != said) {
+        said = agent::Knob("photolog");
+        for (auto& [key, d] : targets_)
+            agent::Out("photo target %08X key %llX %s %ux%u guest %ux%u used %llu ago%s", d.data, (unsigned long long)key, d.depth ? "depth" : "colour", d.w,
+                       d.h, d.gw, d.gh, (unsigned long long)(frame_ - target_used_[d.data]), &d == z ? " <- z" : &d == &t ? " <- shown" : "");
+    }
+    k.texel[0] = 1.0f / float(t.w), k.texel[1] = 1.0f / float(t.h);
+    k.lines = float(h), k.whole = whole ? 1.0f : 0.0f;
+    k.taps = whole ? 180.0f : 700.0f;
+    constexpr DXGI_FORMAT kDepth = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    constexpr uint32_t kCount = sizeof(k) / sizeof(float);
+    Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    ID3D12Resource* depth = nullptr;
+    if (z && z->z_kept >= z->z_draws && z->fb) {
+        Transition(z->fb.Get(), z->fb_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        depth = z->fb.Get();
+    } else if (z) {
+        Transition(z->res.Get(), z->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        depth = z->res.Get();
+    }
+    auto pass = [&](const char* entry, Target* to, ID3D12Resource* a, DXGI_FORMAT af, ID3D12Resource* b, DXGI_FORMAT bf, ID3D12Resource* c) {
+        ID3D12Resource* const src[3] = {a, b, c};
+        const DXGI_FORMAT fmt[3] = {af, bf, kDepth};
+        PassWith(kPhotoHlsl, entry, kBgra, View(*to), to->w, to->h, src, fmt, reinterpret_cast<const float*>(&k), kCount, -1);
+        Transition(to->res.Get(), to->state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    };
+    ID3D12Resource* from = t.res.Get();
+    DXGI_FORMAT ff = t.fmt;
+    if (k.blur > 0 && depth) {
+        Target *a = PhotoStep(kPhotoDof, w, h), *b = PhotoStep(kPhotoFill, w, h);
+        if (!a || !b) return nullptr;
+        pass("dof", a, from, ff, depth, kDepth, nullptr);
+        pass("fill", b, a->res.Get(), kBgra, nullptr, kBgra, nullptr);
+        from = b->res.Get(), ff = kBgra;
+    }
+    ID3D12Resource* glow = nullptr;
+    if (k.bloom > 0) {
+        const uint32_t gh = 270, gw = uint32_t(270 * k.aspect);
+        Target *a = PhotoStep(kPhotoGlow, gw, gh), *b = PhotoStep(kPhotoGlow2, gw, gh);
+        if (!a || !b) return nullptr;
+        k.dirx = 1.0f / float(gw), k.diry = 1.0f / float(gh);
+        pass("bright", a, from, ff, nullptr, kBgra, nullptr);
+        k.dirx = 1.3f / float(gw), k.diry = 0;
+        pass("blur", b, a->res.Get(), kBgra, nullptr, kBgra, nullptr);
+        a = PhotoStep(kPhotoGlow, gw, gh);
+        k.dirx = 0, k.diry = 1.3f / float(gh);
+        pass("blur", a, b->res.Get(), kBgra, nullptr, kBgra, nullptr);
+        glow = a->res.Get();
+    }
+    if (!whole) {
+        w = std::max(2u, uint32_t(std::lround(float(w) * (k.crop[2] - k.crop[0]))));
+        h = std::max(2u, uint32_t(std::lround(float(h) * (k.crop[3] - k.crop[1]))));
+    }
+    Target* out = PhotoStep(kPhotoOut, w, h);
+    if (!out) return nullptr;
+    pass("grade", out, from, ff, glow, kBgra, depth);
+    bound_rt_ = bound_ds_ = nullptr;
+    return out;
+}
+
+// the picture to show; a photo asked for is made, read back and handed over on the way
+Target* D3D12Backend::Photo(Target* t) {
+    if (!app::photo::On()) {
+        DropPhoto();
+        return t;
+    }
+    if (!t) return t;
+    if (uint32_t w = 0, h = 0; app::photo::Capture(w, h)) {
+        std::vector<uint8_t> px;
+        Target* out = PhotoPicture(*t, w, h, false);
+        if (out) {
+            Transition(out->res.Get(), out->state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            const uint32_t ow = out->w, oh = out->h;
+            if (ReadBack(out->res.Get(), ow, oh, px)) {
+                if (gamma_)
+                    for (size_t i = 0; i < px.size(); i += 4)
+                        px[i] = ramp_[kRampBlue + px[i]], px[i + 1] = ramp_[kRampGreen + px[i + 1]], px[i + 2] = ramp_[kRampRed + px[i + 2]];
+                w = ow, h = oh;
+            }
+        }
+        app::photo::Save(std::move(px), w, h);
+        DropPhoto();
+    }
+    const float aspect = app::Widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f;
+    const float vw = std::min(float(bb_w_), float(bb_h_) * aspect);
+    Target* out = PhotoPicture(*t, std::max(2u, uint32_t(vw)), std::max(2u, uint32_t(vw / aspect)), true);
+    for (auto& [key, d] : targets_) d.z_kept = 0;
+    return out ? out : t;
+}
+
 void D3D12Backend::BlitFrame(Target& t) {
     // 16:9 when the console reports a widescreen display, else 4:3
     bool wide = app::Widescreen();
@@ -2958,20 +3823,86 @@ void D3D12Backend::BlitFrame(Target& t) {
     Blit(t.res.Get(), t.fmt, uv, {.gamma = gamma_});
 }
 
+// the picture once more for the video (app/recorder.h), as large as that is, before anything of ours is over it
+void D3D12Backend::Record(Target& t) {
+    record_ = {};
+    const float aspect = app::Widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f;
+    const float vw = std::min(float(bb_w_), float(bb_h_) * aspect);
+    // a minimized window has no size: the settings' then
+    const app::Mode m = bb_w_ < 320 ? app::Output() : app::Mode{uint32_t(std::lround(vw)), uint32_t(std::lround(vw / aspect))};
+    app::recorder::Picture p;
+    if (!app::recorder::Wants(dev_.Get(), m.width, m.height, p)) return;
+    if (record_view_ == ~0u) {
+        if (free_rtv_.empty()) return;
+        record_view_ = free_rtv_.back();
+        free_rtv_.pop_back();
+    }
+    const D3D12_CPU_DESCRIPTOR_HANDLE view = Cpu(rtv_heap_.Get(), record_view_, rtv_inc_);
+    dev_->CreateRenderTargetView(p.texture, nullptr, view);
+    Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    ID3D12Resource* const src[3] = {t.res.Get(), lut_.Get(), nullptr};
+    const DXGI_FORMAT fmt[3] = {t.fmt, kBgra, kBgra};
+    const float k[8] = {float(t.w), float(t.h), float(p.w), float(p.h), gamma_ ? 1.0f : 0.0f, p.flash};
+    PassWith(kRecordHlsl, "scale", kBgra, view, p.w, p.h, src, fmt, k, 8, -1);
+    record_ = p;
+}
+
+void D3D12Backend::RecordTarget(const ImDrawList*, const ImDrawCmd* cmd) {
+    auto& b = *static_cast<D3D12Backend*>(cmd->UserCallbackData);
+    const D3D12_CPU_DESCRIPTOR_HANDLE view = b.Cpu(b.rtv_heap_.Get(), b.record_view_, b.rtv_inc_);
+    b.cl_->OMSetRenderTargets(1, &view, FALSE, nullptr);
+    const float aspect = app::Widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f, w = float(b.bb_w_), h = float(b.bb_h_);
+    const float vw = std::min(w, h * aspect), k = float(b.record_.w) / vw;
+    const D3D12_VIEWPORT vp{-(w - vw) / 2 * k, -(h - vw / aspect) / 2 * k, w * k, h * k, 0, 1};
+    b.cl_->RSSetViewports(1, &vp);
+}
+
+// what belongs to the game but is drawn by us (the rope's crosshair, the story moments' words), the list's first count
+// indices, for the video too
+ImDrawList* D3D12Backend::RecordWords(ImDrawList* from, int count) {
+    if (!record_.texture || !count) return nullptr;
+    ImDrawList* l = from->CloneOutput();
+    ImVector<ImDrawCmd> cmds;
+    ImDrawCmd to;
+    to.UserCallback = RecordTarget, to.UserCallbackData = this;
+    cmds.push_back(to);
+    for (ImDrawCmd c : l->CmdBuffer) {
+        if (c.UserCallback || int(c.IdxOffset) >= count) continue;
+        c.ElemCount = std::min(c.ElemCount, uint32_t(count) - c.IdxOffset);
+        c.ClipRect = ImVec4(0, 0, 16384, 16384);
+        cmds.push_back(c);
+    }
+    l->CmdBuffer.swap(cmds);
+    l->_VtxWritePtr = l->VtxBuffer.end(), l->_IdxWritePtr = l->IdxBuffer.end();  // CloneOutput leaves them, ImGui checks them
+    return l;
+}
+
 void D3D12Backend::RenderUi() {
     std::lock_guard lock(app::UiLock());
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
+    app::DrawRopeHud();
+    app::moments::Draw();
+    ImDrawList* const words = ImGui::GetBackgroundDrawList();
+    const int count = words->IdxBuffer.Size;  // up to here it is in a recording too, nothing after it
     if (app::kGame.ui) app::kGame.ui(fps_);
+    app::photo::Draw();
+    app::perf::Draw();
     app::DrawMenu(fps_);  // usm-recomp: the settings menu over everything
+    app::recorder::Draw();
     ImGui::Render();
+    ImDrawList* const again = RecordWords(words, count);
+    if (again) ImGui::GetDrawData()->AddDrawList(again);
     ID3D12DescriptorHeap* uh[] = {ui_heap_.Get()};
     cl_->SetDescriptorHeaps(1, uh);
     ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), cl_.Get());
+    if (again) IM_DELETE(again);
 }
 
 void D3D12Backend::DrawFrame(Target* t, uint32_t bi) {
+    record_ = {};
+    if (t) Record(*t);
     D3D12_RESOURCE_STATES bs = D3D12_RESOURCE_STATE_PRESENT;
     Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_RENDER_TARGET);
     D3D12_CPU_DESCRIPTOR_HANDLE rh = Cpu(rtv_heap_.Get(), kRtvCount + bi, rtv_inc_);
@@ -2989,10 +3920,27 @@ void D3D12Backend::ReleaseOldTextures() {
     constexpr size_t kTexturesKept = 2048;  // no sweep below this many
     constexpr uint64_t kIdleFrames = 600;
     // textures unused for ten seconds go, levels stream theirs in and out
-    if (presents_ % kSweepEvery != 0 || textures_.size() <= kTexturesKept) return;
+    if (film_ && !films_hd::Playing()) {
+        CurrentFrame().garbage.push_back(std::move(film_));
+        film_ = nullptr;
+        film_shown_ = nullptr;
+    }
+    if (presents_ % kSweepEvery != 0) return;
+    CheckVideoMemory();
+    for (auto& [key, tx] : textures_)  // the 4K interface pictures are big: they go first, and load again when needed
+        if (tx.fine && tx.frame + kIdleFrames < presents_) {
+            CurrentFrame().garbage.push_back(std::move(tx.fine));
+            tx.fine = nullptr;
+            if (!tx.fine_hash) tx.sig = 0;
+            if (tx.height) CurrentFrame().garbage.push_back(std::move(tx.height));
+            tx.height = nullptr;
+        }
+    if (textures_.size() <= kTexturesKept) return;
     for (auto it = textures_.begin(); it != textures_.end();) {
         if (it->second.frame + kIdleFrames < presents_) {
             CurrentFrame().garbage.push_back(it->second.res);
+            if (it->second.fine) CurrentFrame().garbage.push_back(it->second.fine);
+            if (it->second.height) CurrentFrame().garbage.push_back(it->second.height);
             it = textures_.erase(it);
         } else {
             ++it;
@@ -3007,12 +3955,14 @@ void D3D12Backend::ResetFrame() {
         WaitFence(f.fence);
         g_perf.wait += PerfMs(perf_wait);
     }
+    TimeCollect();
     f.alloc->Reset();
     f.garbage.clear();
     f.used = 0;
     f.srv = 0;
     cl_->Reset(f.alloc.Get(), nullptr);
     Begin();
+    TimeBegin();
 }
 
 void D3D12Backend::CountFps() {
@@ -3064,16 +4014,32 @@ void LogPerf() {
 
 void D3D12Backend::Present(const Surface& front) {
     PerfScope perf_present{g_perf.present};
+    unmasked::Frame();
     if (cap_) {
         FinishCapture(front);
     } else if (g_capture.exchange(false) && CaptureOn()) {
         StartCapture();
+    }
+    // usm-recomp agent knob "rtdump" (any new value): the frame's small targets -> agent/rt_<data>_<w>x<h>.bin, BGRA
+    if (static double dumped = 0; agent::On() && agent::Knob("rtdump") != dumped) {
+        dumped = agent::Knob("rtdump");
+        for (auto& [key, rt] : targets_) {
+            if (rt.gw > 512 || rt.gh > 512 || !rt.drawn || TargetStale(rt.data)) continue;
+            CopySource src = PrepareCopySource(rt, {});
+            std::vector<uint8_t> px;
+            if (!src.res || !ReadBack(src.res, rt.gw, rt.gh, px)) continue;
+            char name[64];
+            snprintf(name, sizeof name, "agent/rt_%08X_%ux%u.bin", rt.data, rt.gw, rt.gh);
+            if (FILE* f = fopen(name, "wb")) fwrite(px.data(), 1, px.size(), f), fclose(f);
+            agent::Out("rtdump %s host %ux%u", name, rt.w, rt.h);
+        }
     }
     ResizeSwap();
     Target* t = EnsureTarget(front, false);
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (t) Resolve(*t);
     if (ramp_dirty_) UploadGammaRamp();
+    t = Photo(t);
     Transition(lut_.Get(), lut_state_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
     uint32_t bi = swap_->GetCurrentBackBufferIndex();
@@ -3101,8 +4067,9 @@ void D3D12Backend::Present(const Surface& front) {
         }
     }
     Submit(false);
+    app::recorder::Drawn(queue_.Get());
     if (ui_rb) {
-        Flush();
+        WaitFence(fence_value_);  // not Flush: the list has been sent and is closed
         uint32_t w = ui_fp.Footprint.Width, h = ui_fp.Footprint.Height, pitch = ui_fp.Footprint.RowPitch;
         void* data = nullptr;
         D3D12_RANGE range{0, size_t(pitch) * h};
@@ -3130,10 +4097,13 @@ void D3D12Backend::Present(const Surface& front) {
     bool vsync = app::Get().vsync;
     auto perf_swap = PerfClock::now();
     swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    g_perf_swap_ns += uint64_t(PerfMs(perf_swap) * 1e6);
+    ReportDebugLayer();
     g_perf.swap += PerfMs(perf_swap);
 
     presents_++;
     presents_seen_.store(presents_);
+    agent::LagShown(uint32_t(presents_));
     frame_++;
     ReleaseOldTextures();
     ResetFrame();

@@ -14,6 +14,8 @@
 #include <algorithm>
 
 #include "app/app.h"
+#include "app/recorder.h"
+#include "app/story_moments.h"
 #include "audio/audio.h"
 #include "core/agent.h"
 #include "core/log.h"
@@ -30,6 +32,8 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
             auto next = std::chrono::steady_clock::now();
             for (;;) {
                 render(buf.data(), kFrames);
+                app::moments::Mix(buf.data(), kFrames, kRate);
+                app::recorder::GameSound(buf.data(), kFrames);
                 next += std::chrono::milliseconds(10);
                 std::this_thread::sleep_until(next);
             }
@@ -76,6 +80,8 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
             }
             float* b = &bufs[(n % kSlots) * kFrames * 2];
             render(b, kFrames);
+            app::moments::Mix(b, kFrames, kRate);
+            app::recorder::GameSound(b, kFrames);  // before the volume: a video is as loud however loud the player listens
             // usm-recomp: the settings menu's volume, and silence while another program is in front if asked
             {
                 const app::Settings& st = app::Get();

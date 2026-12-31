@@ -18,6 +18,8 @@
 #include <toml++/toml.hpp>
 
 #include "app/app.h"
+#include "app/photo.h"
+#include "app/recorder.h"
 #include "core/log.h"
 
 namespace app {
@@ -46,13 +48,20 @@ const KeyInfo kKeys[kKeyCount] = {
     {"left_trigger", "Web attack (LT; both: web zip)", VK_LBUTTON},
     {"right_trigger", "Swing (RT)", VK_RBUTTON},
     {"start", "Pause (Start)", VK_ESCAPE},
-    {"back", "Map (Back)", 'B'},
+    {"back", "Map (Back)", 'M'},
     {"dpad_up", "Menu up (d-pad)", VK_UP},
     {"dpad_down", "Menu down (d-pad)", VK_DOWN},
     {"dpad_left", "Menu left (d-pad)", VK_LEFT},
     {"dpad_right", "Menu right (d-pad)", VK_RIGHT},
     {"left_thumb", "Left stick click", 0},
     {"right_thumb", "Camera lock (right stick click)", VK_MBUTTON},
+    {"goals", "City goals", VK_TAB},
+    {"rope", "Web rope (hold: aim)", 'G'},
+    {"reel_in", "Reel web rope in", 'Z'},
+    {"reel_out", "Let web rope out", 'X'},
+    {"mask", "Mask off / on (basement)", 'R'},
+    {"record", "Video recording on / off", VK_F9},
+    {"microphone", "Microphone on / off", VK_F8},
 };
 
 std::string KeyName(uint32_t vk) {
@@ -124,7 +133,11 @@ void Load() {
     Settings& s = Get();
     toml::table t;
     try {
-        t = toml::parse_file(File().string());
+        // opened here: parse_file takes a UTF-8 path, string() gives the ANSI one, and a folder with a letter like
+        // "\u015f" in its name was not found
+        std::ifstream f(File(), std::ios::binary);
+        if (!f) return;
+        t = toml::parse(f);
     } catch (...) {
         return;
     }
@@ -134,8 +147,11 @@ void Load() {
     s.width = t["width"].value_or(s.width);
     s.height = t["height"].value_or(s.height);
     s.render_percent = t["render_percent"].value_or(s.render_percent);
-    s.fps_cap = t["fps_cap"].value_or(s.fps_cap);
+    // "frame_rate", not the "fps_cap" of old files: that one never did anything, and most have it at 60
+    s.frame_rate = t["frame_rate"].value_or(s.frame_rate);
+    if (s.frame_rate) s.frame_rate = std::clamp(s.frame_rate, 30u, kMostFrames);
     s.vsync = t["vsync"].value_or(s.vsync);
+    s.performance_display = std::min(t["performance_display"].value_or(s.performance_display), 2u);
     s.aniso = t["anisotropic_filtering"].value_or(s.aniso);
     s.join_ip = t["join_ip"].value_or(s.join_ip);
     s.keyboard_mouse = t["keyboard_mouse"].value_or(s.keyboard_mouse);
@@ -147,9 +163,25 @@ void Load() {
     s.mute_in_background = t["mute_in_background"].value_or(s.mute_in_background);
     s.language = t["language"].value_or(s.language);
     s.menu_language = t["menu_language"].value_or(s.menu_language);
+    s.subtitles = t["subtitles"].value_or(s.subtitles);
     std::string layout = t["ui_layout"].value_or(std::string(kLayouts[uint32_t(s.ui_layout)]));
     for (uint32_t i = 0; i < 3; i++)
         if (layout == kLayouts[i]) s.ui_layout = UiLayout(i);
+    s.ui_4k = t["ui_4k"].value_or(s.ui_4k);
+    s.tex_2k = t["tex_2k"].value_or(s.tex_2k);
+    s.films_hd = t["films_hd"].value_or(s.films_hd);
+    s.far_city = t["far_city"].value_or(s.far_city);
+    s.new_water = t["new_water"].value_or(s.new_water);
+    s.pom = t["surface_depth"].value_or(s.pom);
+    s.suit_damage = t["suit_damage"].value_or(s.suit_damage);
+    s.painted_suit = t["painted_suit"].value_or(s.painted_suit);
+    s.rec_quality = std::min(t["recording_quality"].value_or(s.rec_quality), 3u);
+    s.rec_bigger = std::min(t["recording_bigger"].value_or(s.rec_bigger), 2u);
+    s.rec_mic = t["recording_microphone"].value_or(s.rec_mic);
+    s.rec_mic_device = t["recording_microphone_device"].value_or(s.rec_mic_device);
+    s.rec_mic_name = t["recording_microphone_name"].value_or(s.rec_mic_name);
+    s.rec_mic_volume = std::min(t["recording_microphone_volume"].value_or(s.rec_mic_volume), 200u);
+    s.rec_folder = t["recording_folder"].value_or(s.rec_folder);
     if (const toml::table* keys = t["keys"].as_table())
         for (uint32_t i = 0; i < kKeyCount; i++)
             if (auto v = (*keys)[kKeys[i].key].value<std::string>()) s.keys.vk[i] = ParseKey(*v);
@@ -168,8 +200,9 @@ toml::table Table() {
                   {"width", int64_t(s.width)},
                   {"height", int64_t(s.height)},
                   {"render_percent", int64_t(s.render_percent)},
-                  {"fps_cap", int64_t(s.fps_cap)},
+                  {"frame_rate", int64_t(s.frame_rate)},
                   {"vsync", s.vsync},
+                  {"performance_display", int64_t(s.performance_display)},
                   {"anisotropic_filtering", int64_t(s.aniso)},
                   {"join_ip", s.join_ip},
                   {"keyboard_mouse", s.keyboard_mouse},
@@ -181,7 +214,23 @@ toml::table Table() {
                   {"mute_in_background", s.mute_in_background},
                   {"language", int64_t(s.language)},
                   {"menu_language", int64_t(s.menu_language)},
-                  {"ui_layout", kLayouts[uint32_t(s.ui_layout)]}};
+                  {"subtitles", s.subtitles},
+                  {"ui_layout", kLayouts[uint32_t(s.ui_layout)]},
+                  {"ui_4k", s.ui_4k},
+                  {"tex_2k", s.tex_2k},
+                  {"films_hd", s.films_hd},
+                  {"far_city", s.far_city},
+                  {"new_water", s.new_water},
+                  {"surface_depth", s.pom},
+                  {"suit_damage", s.suit_damage},
+                  {"painted_suit", s.painted_suit},
+                  {"recording_quality", int64_t(s.rec_quality)},
+                  {"recording_bigger", int64_t(s.rec_bigger)},
+                  {"recording_microphone", s.rec_mic},
+                  {"recording_microphone_device", s.rec_mic_device},
+                  {"recording_microphone_name", s.rec_mic_name},
+                  {"recording_microphone_volume", int64_t(s.rec_mic_volume)},
+                  {"recording_folder", s.rec_folder}};
     toml::table keys;
     for (uint32_t i = 0; i < kKeyCount; i++) keys.insert(kKeys[i].key, KeyName(s.keys.vk[i]));
     t.insert("keys", std::move(keys));
@@ -242,8 +291,9 @@ bool Widescreen() {
 }
 
 float RenderScale(uint32_t guest_height) {
+    if (const float k = photo::Scale(); k > 0) return k;  // a photo is being taken
     float h = Output().height * (Get().render_percent / 100.0f);
-    return guest_height ? std::max(h / guest_height, 0.1f) : 1.0f;
+    return guest_height ? std::max({h / guest_height, 0.1f, recorder::Scale()}) : 1.0f;
 }
 
 }  // namespace app

@@ -13,6 +13,7 @@
 #include <map>
 #include <mutex>
 #include <sstream>
+#include <utility>
 #include <vector>
 
 #include "app/app.h"
@@ -41,6 +42,8 @@ struct Action {
     int16_t x = 0, y = 0;
 };
 std::vector<Action> g_actions;
+clock::time_point g_lag_press{}, g_lag_seen{}, g_lag_drawn{};  // knob "lag"
+uint32_t g_lag_present = 0;                                    // the present that shows it
 // "mouse DX DY SECS": the mouse moves DX, DY counts a second (x right, y down) for SECS
 clock::time_point g_mouse_until, g_mouse_last;
 double g_mouse_rx = 0, g_mouse_ry = 0;
@@ -49,6 +52,7 @@ bool g_cursor_set = false;
 float g_cursor_x = 0, g_cursor_y = 0;
 uint32_t g_cursor_moves = 0, g_left_downs = 0, g_right_downs = 0;
 int g_wheel = 0;
+bool g_goals = false;  // "goals"
 clock::time_point g_left_until;
 
 const char* kDigital[] = {"up", "down", "left", "right", "start", "back", "lthumb", "rthumb"};
@@ -87,6 +91,7 @@ void Command(const std::string& line, uint32_t frame) {
         }
         if (a.digital < 0 && a.analog < 0) return OutLocked("error unknown button " + b);
         g_actions.push_back(a);
+        g_lag_press = clock::now(), g_lag_seen = g_lag_drawn = {}, g_lag_present = 0;
         ok(line);
     } else if (cmd == "stick") {
         std::string which;
@@ -107,7 +112,7 @@ void Command(const std::string& line, uint32_t frame) {
     } else if (cmd == "cursor") {  // cursor X Y: the menu pointer on the game's 640x480 grid
         in >> g_cursor_x >> g_cursor_y;
         g_cursor_set = true;
-        g_cursor_moves++;
+        g_cursor_moves++; g_lag_press = g_lag_seen = clock::now(), g_lag_drawn = {}, g_lag_present = 0;
         ok(line);
     } else if (cmd == "click") {  // click [left|right] [SECS]: a press, held SECS (default 0.1)
         std::string b = "left";
@@ -125,6 +130,9 @@ void Command(const std::string& line, uint32_t frame) {
         int n = 0;
         in >> n;
         g_wheel += n;
+        ok(line);
+    } else if (cmd == "goals") {  // the city goals' key
+        g_goals = true;
         ok(line);
     } else if (cmd == "release") {
         g_actions.clear();
@@ -238,12 +246,30 @@ void Pad(int port, input::Pad& p) {
             it = g_actions.erase(it);
             continue;
         }
+        if (g_lag_seen == clock::time_point{}) g_lag_seen = now;
         if (it->digital >= 0) p.buttons |= uint16_t(1u << it->digital);
         if (it->analog >= 0) p.analog[it->analog] = 0xFF;
         if (it->stick == 0) p.lx = it->x, p.ly = it->y;
         if (it->stick == 1) p.rx = it->x, p.ry = it->y;
         ++it;
     }
+}
+
+void LagChanged() {
+    if (!On()) return;
+    std::lock_guard lock(g_lock);
+    if (g_lag_seen == clock::time_point{} || g_lag_drawn != clock::time_point{}) return;
+    g_lag_drawn = clock::now();
+    g_lag_present = g_last_frame + 1;
+}
+
+void LagShown(uint32_t present) {
+    if (!On() || Knob("lag") <= 0) return;
+    std::lock_guard lock(g_lock);
+    if (!g_lag_present || present < g_lag_present) return;
+    auto ms = [](clock::time_point t) { return std::to_string(std::chrono::duration<double, std::milli>(t - g_lag_press).count()).substr(0, 5); };
+    OutLocked("lag read " + ms(g_lag_seen) + " drawn " + ms(g_lag_drawn) + " shown " + ms(clock::now()));
+    g_lag_present = 0;
 }
 
 std::string UiShotPath() {
@@ -307,6 +333,11 @@ bool Pointer(float& x, float& y, uint32_t& moves, uint32_t& left_downs, uint32_t
     left_held = clock::now() < g_left_until;
     wheel = g_wheel;
     return true;
+}
+
+bool GoalsKey() {
+    std::lock_guard lock(g_lock);
+    return std::exchange(g_goals, false);
 }
 
 double Knob(const char* name) {

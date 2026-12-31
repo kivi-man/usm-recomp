@@ -66,5 +66,20 @@ __pycache__/
 *.xbe
 *.iso
 
+# the user's upscaled films, and what is made of them
+/upscaled videolar/
+films_hd/
+
 # merge leftovers
 *.orig
+
+# the upscaled textures and their packs (tools/tex_pack.py): game content
+*.pack
+*.pack.part
+*.pack.part.txt
+
+# another build folder
+/build-dev/
+
+# measured from the game's city (tools/city_gen.py reads it): game content
+/tools/city_blocks.json

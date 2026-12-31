@@ -8,6 +8,7 @@
 #include <map>
 #include <vector>
 
+#include "core/agent.h"
 #include "audio/audio.h"
 #include "xbe/xbe.h"
 #include "xdk/hle.h"
@@ -122,6 +123,7 @@ struct Voice {
     bool sync = false;  // held until IDirectSound_SynchPlayback
     bool active = false, ending = false;  // stream: took a packet since it went quiet, quiet again once they run out
     double pos = 0;  // frames
+    double heard = 0;  // stream: frames played since its first packet (StreamHeard)
     uint32_t freq = 0;
     // stream
     uint32_t max_packets = 1, callback = 0, context = 0;
@@ -134,6 +136,7 @@ struct Voice {
     bool is3d = false;
     uint32_t mode = 0;  // DS3DMODE: 1 head relative, 2 disabled
     float p[3] = {}, min_dist = 1, max_dist = 1e9f;
+    float low[2][2] = {};  // the filter of what comes through a wall
     // ADPCM block cache
     int64_t block = -1;
     int16_t decoded[65 * 8];
@@ -145,6 +148,8 @@ struct Done {
 
 std::recursive_mutex g_lock;
 std::map<uint32_t, Voice> g_voices;
+// the room the listener is in, and how shut it is: what sounds outside of it is dull and lower
+float g_room[6] = {}, g_walls = 0;
 float g_listener[3] = {}, g_front[3] = {0, 0, 1}, g_top[3] = {0, 1, 0};
 // Completed packets' callbacks, run as the XDK runs them: in DirectSoundDoWork on the title's thread, so they never
 // overlap the title's own stream code. A stream flushed or released runs its own at once, before it is gone.
@@ -295,6 +300,8 @@ void Render(float* out, uint32_t frames) {
         if (v.paused || v.sync || (!v.stream && !v.playing)) continue;
         float g[2][2];
         Levels(v, g);
+        const bool out_there = g_walls > 0 && v.is3d && v.mode == 0 &&
+                               (v.p[0] < g_room[0] || v.p[1] < g_room[1] || v.p[2] < g_room[2] || v.p[0] > g_room[3] || v.p[1] > g_room[4] || v.p[2] > g_room[5]);
         uint32_t base = v.data + v.play_start;
         double step = double(v.freq ? v.freq : v.rate) / audio::kRate;
         for (uint32_t i = 0; i < frames; i++) {
@@ -349,9 +356,17 @@ void Render(float* out, uint32_t frames) {
             float t = float(v.pos - f);
             a += (a1 - a) * t;
             b += (b1 - b) * t;
+            if (out_there) {
+                float* const x[2] = {&a, &b};
+                for (int c = 0; c < 2; c++) {
+                    v.low[c][0] += (*x[c] - v.low[c][0]) * 0.11f, v.low[c][1] += (v.low[c][0] - v.low[c][1]) * 0.11f;  // some 900 Hz
+                    *x[c] += (v.low[c][1] * 0.55f - *x[c]) * g_walls;
+                }
+            }
             out[i * 2] += a * g[0][0] + b * g[1][0];
             out[i * 2 + 1] += a * g[0][1] + b * g[1][1];
             v.pos += step;
+            v.heard += step;
         }
     }
     for (uint32_t i = 0; i < frames * 2; i++) out[i] = std::clamp(out[i], -1.0f, 1.0f);
@@ -447,6 +462,28 @@ float F32(uint32_t v) {
 }
 
 }  // namespace
+
+// house.cpp: the room the player hears from (least corner, greatest corner) and how shut it is, 0 none to 1. Any thread
+void SoundRoom(const float* box, float walls) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (box) std::memcpy(g_room, box, sizeof g_room);
+    g_walls = walls;
+    if (static double said = 0; agent::On() && agent::Knob("voicelog") != said) {  // agent knob, each new value: what sounds
+        said = agent::Knob("voicelog");
+        for (auto& [obj, v] : g_voices)
+            if (!v.paused && !v.sync && (v.stream ? v.active : v.playing))
+                agent::Out("voice %08X 3d %d mode %u at %.1f %.1f %.1f volume %.3f stream %d", obj, v.is3d, v.mode, v.p[0], v.p[1], v.p[2], v.volume, v.stream);
+        agent::Out("voices heard from %.1f %.1f %.1f, walls %.2f", g_listener[0], g_listener[1], g_listener[2], g_walls);
+    }
+}
+
+// usm-recomp: how many seconds of its sound a stream has played since it began, -1 when obj is no stream (subtitles)
+double StreamHeard(uint32_t obj) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    const auto it = g_voices.find(obj);
+    if (it == g_voices.end() || !it->second.stream || !it->second.rate) return -1;
+    return it->second.heard / it->second.rate;
+}
 
 // device
 
@@ -873,6 +910,7 @@ STREAM(Process, 3) {
     if (pk.completed_ptr) W32(pk.completed_ptr, 0);
     if (pk.status_ptr) W32(pk.status_ptr, kPacketPending);
     v.packets.push_back(pk);
+    if (!v.active) v.heard = 0;
     v.active = true;
     v.ending = false;
     return 0;

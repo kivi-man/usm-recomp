@@ -4,7 +4,8 @@
 // The fonts sit in the GAME pack of data/packs/amalga_xb.pak (pack table at 0x38, 80-byte entries: offset at +8,
 // size at +12, name at +0x30). Each is a text table ("; font file", the .FDF: per character its rectangle in the
 // atlas, advance and offset) and a DXT3 atlas (a DDS) of grey letters with a black outline, which the game colours
-// as it draws. tools/font_extract.py reads the same; NOTES.md "Game fonts" has the four fonts.
+// as it draws. Where the 4K interface pack (gpu/ui_pack.h) has the atlas, the letters come from there, two or four times
+// as fine by the display's height. tools/font_extract.py reads the same; NOTES.md "Game fonts" has the four fonts.
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -24,6 +25,7 @@
 #include "app/app.h"
 #include "core/button_art.h"
 #include "core/log.h"
+#include "gpu/ui_pack.h"
 #include "kernel/disc.h"
 
 // one 4x4 DXT3 block: 4-bit alpha, then the colour block always in its four-colour form
@@ -109,6 +111,56 @@ uint32_t U32(const std::vector<uint8_t>& b, size_t at) {
     return v;
 }
 
+// a BC7 block as tools/bc7pack.cpp writes them all: mode 6, one line of RGBA colours in 16 steps
+bool DecodeBc7(const uint8_t* blk, uint32_t* out, int pitch) {
+    static constexpr int kW[16] = {0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64};
+    int at = 0;
+    auto get = [&](int n) {
+        int v = 0;
+        for (int i = 0; i < n; i++, at++) v |= (blk[at >> 3] >> (at & 7) & 1) << i;
+        return v;
+    };
+    if (get(7) != 1 << 6) return false;
+    int e[2][4];
+    for (int c = 0; c < 4; c++) e[0][c] = get(7) * 2, e[1][c] = get(7) * 2;
+    for (auto& v : e) {
+        const int p = get(1);
+        for (int& c : v) c += p;
+    }
+    for (int i = 0; i < 16; i++) {
+        const int w = kW[get(i ? 4 : 3)];
+        uint32_t px = 0;
+        for (int c = 0; c < 4; c++) px |= uint32_t(((64 - w) * e[0][c] + w * e[1][c] + 32) >> 6) << (c * 8);
+        out[(i / 4) * pitch + i % 4] = px;
+    }
+    return true;
+}
+
+// the atlas from the 4K pack, `fine` times as large (the pack has it at eight, and halves)
+bool FineAtlas(const std::vector<uint8_t>& dxt3, app::BitmapFont& f) {
+    // the letters are drawn at 0.6 to 1.2 of the display's pixels to a line of the game's 480
+    const int want = app::Desktop().height >= 1300 ? 4 : 2;
+    gpu::TextureDesc d;
+    d.width = uint32_t(f.width), d.height = uint32_t(f.height);
+    ui_pack::Picture p;
+    if (!ui_pack::Find(d, dxt3, p)) return false;
+    size_t skip = 0;
+    uint32_t w = p.width, h = p.height, level = 0;
+    for (; w > d.width * uint32_t(want) && level + 1 < p.levels; level++, w /= 2, h /= 2) skip += size_t(w / 4) * (h / 4) * 16;
+    if (w != d.width * uint32_t(want) || h != d.height * uint32_t(want) || skip + size_t(w / 4) * (h / 4) * 16 > p.data.size())
+        return false;
+    std::vector<uint32_t> px(size_t(w) * h);
+    const uint8_t* src = p.data.data() + skip;
+    for (uint32_t y = 0; y < h; y += 4)
+        for (uint32_t x = 0; x < w; x += 4, src += 16)
+            if (!DecodeBc7(src, px.data() + size_t(y) * w + x, int(w))) return false;
+    f.rgba = std::move(px);
+    f.width = int(w), f.height = int(h), f.fine = want;
+    f.cell *= want, f.ascent *= want;
+    for (auto& g : f.glyphs) g.x *= want, g.y *= want, g.gw *= want, g.gh *= want, g.adv *= want, g.gx *= want, g.gy *= want;
+    return true;
+}
+
 bool Atlas(const std::vector<uint8_t>& pack, uint32_t at, app::BitmapFont& f) {
     if (at + 128 > pack.size() || std::memcmp(pack.data() + at, "DDS ", 4) != 0) return false;
     f.height = int(U32(pack, at + 12));
@@ -118,8 +170,9 @@ bool Atlas(const std::vector<uint8_t>& pack, uint32_t at, app::BitmapFont& f) {
         return false;
     size_t bytes = size_t(f.width / 4) * (f.height / 4) * 16;
     if (at + 128 + bytes > pack.size()) return false;
-    f.rgba.assign(size_t(f.width) * f.height, 0);
     const uint8_t* src = pack.data() + at + 128;
+    if (FineAtlas(std::vector<uint8_t>(src, src + bytes), f)) return true;
+    f.rgba.assign(size_t(f.width) * f.height, 0);
     for (int by = 0; by < f.height / 4; by++)
         for (int bx = 0; bx < f.width / 4; bx++, src += 16)
             UsmDecodeDxt3(src, f.rgba.data() + size_t(by * 4) * f.width + bx * 4, f.width);
@@ -185,17 +238,17 @@ bool Font(const std::vector<uint8_t>& pack, const FontPlace& place, app::BitmapF
 // the PlayStation pictures under the game's atlas, at 0x100 past the characters they stand in for
 void AddPlayStation(app::BitmapFont& f) {
     const std::vector<app::BitmapFont::Glyph> game = f.glyphs;
-    const int columns = f.width / 32;
+    const int k = f.fine, side = 32 * k, columns = f.width / side;
     int n = 0;
     for (const auto& g : game) {
-        const int x = n % columns * 32 + 2, y = f.height + 2;
-        std::vector<uint32_t> cell(32 * 32, 0);
-        if (g.ch < 0xE000 || !button_art::Draw(input::Device::PlayStation, int(g.ch - 0xE000), cell, 32, 32, 2, 2, 1)) continue;
-        if (n % columns == 0) f.rgba.resize(f.rgba.size() + size_t(f.width) * 32, 0);
-        const int row = n / columns * 32;
-        for (int j = 0; j < 32; j++)
-            std::copy_n(cell.data() + j * 32, 32, f.rgba.data() + size_t(f.height + row + j) * f.width + x - 2);
-        f.glyphs.push_back({g.ch + 0x100, x, y + row, button_art::kCell, button_art::kCell, g.adv, g.gx, g.gy});
+        const int x = n % columns * side + 2 * k, y = f.height + 2 * k;
+        std::vector<uint32_t> cell(size_t(side) * side, 0);
+        if (g.ch < 0xE000 || !button_art::Draw(input::Device::PlayStation, int(g.ch - 0xE000), cell, side, side, 2 * k, 2 * k, float(k))) continue;
+        if (n % columns == 0) f.rgba.resize(f.rgba.size() + size_t(f.width) * side, 0);
+        const int row = n / columns * side;
+        for (int j = 0; j < side; j++)
+            std::copy_n(cell.data() + j * side, side, f.rgba.data() + size_t(f.height + row + j) * f.width + x - 2 * k);
+        f.glyphs.push_back({g.ch + 0x100, x, y + row, button_art::kCell * k, button_art::kCell * k, g.adv, g.gx, g.gy});
         n++;
     }
     f.height = int(f.rgba.size() / size_t(f.width));
@@ -233,7 +286,7 @@ bool LoadSkin(app::MenuSkin& skin) {
             skin.lt = 0xE000 + 38;
             skin.rt = 0xE000 + 33;
         }
-        if (ok) LOGI("menu skin: the game's fonts loaded");
+        if (ok) LOGI("menu skin: the game's fonts loaded%s", skin.text.fine > 1 ? ", from the 4K pack" : "");
         return ok;
     }
     LOGW("menu skin: no GAME pack in %s", kPak);

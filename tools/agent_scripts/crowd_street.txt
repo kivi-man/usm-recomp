@@ -1,0 +1,7 @@
+# after city.txt: down into a street with people (the start roof's), at 60
+set fps 60
+set tpx -1262
+set tpy 2.5
+set tpz -752
+set tpgo 1
+wait 5

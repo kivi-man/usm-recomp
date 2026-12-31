@@ -54,6 +54,8 @@ const char* kCommonTail = R"(    float4 spread[4];
     float4 amb;
     float4 lt[56];
     float4 rtshift;
+    float4 pomview;
+    float4 pomset;
 };
 )";
 
@@ -820,14 +822,96 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     return s;
 }
 
+bool PositionRows(const std::string& s, int rows[3]) {
+    const char lanes[3] = {'x', 'y', 'w'};
+    for (int i = 0; i < 3; i++) {
+        size_t at = s.find(F("        oPos.%c = mr.%c;", lanes[i], lanes[i]));
+        if (at == std::string::npos) return false;
+        size_t line = s.rfind("precise float4 mr = dot(", at), c = s.find("((c[", line);
+        if (line == std::string::npos || at - line > 200 || c > at) return false;
+        rows[i] = std::atoi(s.c_str() + c + 4);
+        if (s.compare(s.find(']', c), 9, "]).xyzw))") != 0) return false;
+    }
+    return true;
+}
+
+// Parallax occlusion mapping: the view ray is followed below the surface until it meets the height map (255 the
+// surface). The surface's frame comes from the screen derivatives of the view space position and the coordinates,
+// as the title's vertices carry no tangents. Fades out where it would move less than a pixel.
+const char* kPom = R"(
+Texture2D<float> pomtex : register(t4);
+// where the look along shift meets the surface: steps, then halved, as the joints' walls are upright
+float3 pomhit(SamplerState s, float2 uv, float2 shift, float lod, int steps) {
+    float ds = 1.0 / steps, d = 0;
+    [loop] for (int i = 0; i < steps; i++) {
+        if (d >= 1 - pomtex.SampleLevel(s, uv + shift * d, lod)) break;
+        d += ds;
+    }
+    if (d <= 0) return float3(uv, 0);
+    float a = d - ds, b = min(d, 1);
+    [loop] for (int j = 0; j < 4; j++) {
+        float m = (a + b) * 0.5;
+        if (m >= 1 - pomtex.SampleLevel(s, uv + shift * m, lod)) b = m;
+        else a = m;
+    }
+    return float3(uv + shift * b, b);
+}
+float4 pom(Texture2D tex, SamplerState s, float2 uv, float4 pos) {
+    float2 pomdx = ddx(uv), pomdy = ddy(uv);
+    float4 plain = tex.SampleGrad(s, uv, pomdx, pomdy);
+    float3 p = float3(pos.xy * pomset.zw * pomview.xy - pomview.zw, 1) * pos.w;
+    float3 px = ddx(p), py = ddy(p), n = cross(px, py);
+    float area = dot(n, n), duv = abs(pomdx.x * pomdy.y - pomdx.y * pomdy.x);
+    if (area < 1e-20 || duv < 1e-14) return plain;
+    float len = sqrt(area);
+    n /= len;
+    float3 v = normalize(p);
+    float nv = dot(n, v);
+    if (nv < 0) n = -n, nv = -nv, len = -len;
+    float3 vt = v - n * nv;
+    // vt in the triangle's screen steps, so in texture coordinates
+    float2 st = float2(dot(cross(vt, py), n), dot(cross(px, vt), n)) / len;
+    float2 dir = st.x * pomdx + st.y * pomdy;
+    float depth = pomset.x * sqrt(abs(len) / duv);         // in view space units
+    float2 shift = dir * depth / max(nv, 0.3);
+    uint tw, th, tl;
+    pomtex.GetDimensions(0, tw, th, tl);
+    float2 size = float2(tw, th);
+    float lod = max(0, 0.5 * log2(max(min(dot(pomdx * size, pomdx * size), dot(pomdy * size, pomdy * size)), 1e-12)));
+    // the deepest joint's size on the screen, looked at straight
+    float seen = depth * sqrt(area > 0 ? 1 / abs(len) : 0);
+    float fade = saturate(seen * 1.2 - 0.35);
+    if (fade <= 0) return plain;
+    shift *= fade;
+    int steps = int(clamp(length(shift * size) / exp2(lod) * 0.7, 6, 32));
+    // four looks a pixel: the edges of the blocks are inside the triangle, where nothing else smooths them
+    static const float2 at4[4] = {float2(-0.125, -0.375), float2(0.375, -0.125), float2(-0.375, 0.125), float2(0.125, 0.375)};
+    float2 o = exp2(lod) / size;
+    float4 sum = 0;
+    [loop] for (int k = 0; k < 4; k++) {
+        float3 hit = pomhit(s, uv + at4[k].x * pomdx + at4[k].y * pomdy, shift, lod, steps);
+        float2 at = hit.xy;
+        float4 c = tex.SampleGrad(s, at, pomdx * 0.6, pomdy * 0.6);
+        // lit from the picture's top left: a thin line on the edges turned to it, a dark one on the others, joints darker
+        float slope = pomtex.SampleLevel(s, at + o, lod) - pomtex.SampleLevel(s, at - o, lod);
+        c.rgb *= 1 + fade * pomset.y * (clamp(slope, -0.6, 0.3) - 1.2 * hit.z);
+        sum += c;
+    }
+    return saturate(sum * 0.25);
+}
+)";
+
 std::string PixelHlsl(const PixelKey& k) {
     std::string s = Common();
     s += PsHelpers();
+    int deep = -1;
     for (int i = 0; i < 4; i++) {
         const TexInfo& t = k.tex[i];
         const char* type = t.shadow ? "Texture2D<float>" : t.kind == kTex3D ? "Texture3D" : t.kind == kTexCube ? "TextureCube" : "Texture2D";
         s += F("%s tex%d : register(t%d);\n%s smp%d : register(s%d);\n", type, i, i, t.shadow ? "SamplerComparisonState" : "SamplerState", i, i);
+        if (t.flags & kTexHeight) deep = i;
     }
+    if (deep >= 0) s += kPom;
     s += F("float4 main(VOut i, bool front : SV_IsFrontFace) : SV_Target {\n");
     s += "    float4 tc0 = i.tc0, tc1 = i.tc1, tc2 = i.tc2, tc3 = i.tc3;\n";
     s += k.two_sided ? "    float4 v0 = front ? i.d0 : i.b0, v1 = front ? i.d1 : i.b1;\n" : "    float4 v0 = i.d0, v1 = i.d1;\n";
@@ -899,6 +983,14 @@ std::string PixelHlsl(const PixelKey& k) {
         }
         body += "cur.rgb = saturate(cur.rgb + v1.rgb);\n";
         body += "float4 outc = float4(lerp(fogin.rgb, cur.rgb, fogin.a), cur.a);\n";
+    }
+    if (deep >= 0) {  // the stage's fetch at the moved coordinates, with the mip level of the surface as it is
+        std::string at = F("tex%d.Sample(smp%d, ", deep, deep);
+        size_t p = body.find(at), e = p == std::string::npos ? p : body.find(");\n", p);
+        if (e != std::string::npos) {
+            std::string uv = body.substr(p + at.size(), e - p - at.size());
+            body.replace(p, e - p, F("pom(tex%d, smp%d, ", deep, deep) + uv + ", i.pos");
+        }
     }
     body += "alphatest(outc.a);\n" + Hooks().Output() + "return outc;\n}\n";
     s += body;

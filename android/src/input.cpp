@@ -471,8 +471,6 @@ bool PadSeen() { return true; }  // no keyboard here: button pictures always
 // the touch buttons are named as the Xbox controller's
 Device ActiveDevice() { return g_device.load(); }
 
-void PressConfirm() { InjectPress(kMenuA); }
-
 void InjectPress(uint32_t menu_bits) {
     std::lock_guard lock(g_inject_lock);
     if (g_inject.size() < 16) g_inject.push_back(menu_bits);
@@ -491,6 +489,9 @@ bool TakeMouseLook(float& dx, float& dy) {
 
 // no pointer on the phone yet: the game's menus are played with the touch buttons
 Pointer TakePointer() { return {}; }
+bool TakeGoalsKey() { return false; }  // no keyboard
+Rope TakeRope() { return {}; }  // the web rope: no keys for it here
+void RopeBlocks(bool, bool) {}
 void SetPointerMode(bool) {}
 
 void Rumble(int port, uint16_t left, uint16_t right) {

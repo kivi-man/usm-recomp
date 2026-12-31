@@ -20,7 +20,16 @@ enum : uint32_t {
     kMenuLT = 0x4000, kMenuRT = 0x8000,
 };
 uint32_t MenuButtons();
-void PressConfirm();  // controller 1 presses A once, a few polls from now, after the menu's own buttons are up
+// the photo mode's view of the controllers: the buttons (kMenu* bits, the sticks not among them, and the two below)
+// and the sticks and triggers, -1 to 1 with their dead zones off
+enum : uint32_t { kMenuLThumb = 0x40, kMenuRThumb = 0x80 };
+struct Free {
+    uint32_t buttons = 0;
+    float lx = 0, ly = 0, rx = 0, ry = 0, lt = 0, rt = 0;
+};
+Free FreePad();
+// the mouse's counts since the last call (nothing else reads these)
+void TakeMouseCounts(float& dx, float& dy);
 // controller 1 presses these buttons (kMenu* bits) once: 50 ms down, 50 ms up, after earlier injected presses and
 // once the settings menu's own buttons are up
 void InjectPress(uint32_t menu_bits);
@@ -38,6 +47,21 @@ struct Pointer {
     int wheel = 0;  // notches since the last TakePointer, away from the user positive
 };
 Pointer TakePointer();
+// the city goals' key (settings, kKeyGoals) went down since the last call: src/retail/goals_key.cpp
+bool TakeGoalsKey();
+// the mask's key (kKeyMask) or the black button since the last call: 0 nothing, 1 a short press, 2 it is held. While this is asked, the game does not see the
+// black button: src/retail/peter.cpp. Agent knobs, each new value: "maskkey" a press of the key, "clothkey" held
+int TakeMaskKey();
+// the web rope (src/retail/web_ropes.cpp), as the last poll had it. While it is asked for, once a frame of play, the
+// rope's key takes the mouse buttons (a pad's left stick click its triggers) from the game: they shoot ropes
+struct Rope {
+    bool held = false, left = false, right = false;  // its key; with it, a web from that hand
+    bool in = false, out = false;                    // reel, let out
+    bool jump = false, swing = false, fast = false, act = false;  // A, RT, X or Shift; any button of the game's
+    float x = 0, y = 0;                              // the left stick
+};
+Rope TakeRope();
+void RopeBlocks(bool triggers, bool rest);  // kept from the game: the triggers; the stick and the other buttons
 // the game shows a menu: the arrow shows once the mouse moves (until a key or controller is used), the mouse
 // buttons are not controller buttons (and stay off for the game after the menu, until let go)
 void SetPointerMode(bool menus);

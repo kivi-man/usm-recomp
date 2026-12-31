@@ -51,7 +51,7 @@ constexpr uint32_t kHeaderRing = 1u << 20;  // guest memory for header copies; a
 
 enum class WaitFor : uint8_t { ReadBack, Resource, Fence, Flush, Copy, Frame, Count };
 
-enum class Op : uint8_t { State, Draw, Clear, Copy, Present, Sync, RecordLate, Flush, Gamma, ClearReport, GetReport, Interval };
+enum class Op : uint8_t { State, Draw, Clear, Copy, Present, Sync, RecordLate, Flush, Gamma, ClearReport, GetReport, Interval, Far, Sea, Fire, Rooms };
 
 struct Cmd {
     Op op;
@@ -194,6 +194,46 @@ public:
     }
 
     // rects and points are taken now; the copy itself, CPU or GPU, runs in order like the console's
+    void FarCity(const State& s, const far_city::View& v) override {
+        SendState(s);
+        Cmd c{Op::Far};
+        c.data = Put(&v, sizeof v);
+        cur_->cmds.push_back(c);
+        Use(s.rt.header);
+        Use(s.zs.header);
+        Written(s.rt);
+    }
+
+    void Fire(const State& s, const night_fire::View& v) override {
+        SendState(s);
+        Cmd c{Op::Fire};
+        c.data = Put(&v, sizeof v);
+        cur_->cmds.push_back(c);
+        Use(s.rt.header);
+        Use(s.zs.header);
+        Written(s.rt);
+    }
+
+    void Rooms(const State& s, const rooms::View& v) override {
+        SendState(s);
+        Cmd c{Op::Rooms};
+        c.data = Put(&v, sizeof v);
+        cur_->cmds.push_back(c);
+        Use(s.rt.header);
+        Use(s.zs.header);
+        Written(s.rt);
+    }
+
+    void Sea(const State& s, const sea::View& v) override {
+        SendState(s);
+        Cmd c{Op::Sea};
+        c.data = Put(&v, sizeof v);
+        cur_->cmds.push_back(c);
+        Use(s.rt.header);
+        Use(s.zs.header);
+        Written(s.rt);
+    }
+
     void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects, uint32_t dst_points) override {
         auto t = Clock::now();
         Cmd c{Op::Copy};
@@ -445,7 +485,11 @@ private:
             Batch* b;
             {
                 std::unique_lock lock(m_);
-                cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+                if (!stop_ && queue_.empty()) {
+                    auto t = Clock::now();
+                    cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+                    g_perf_idle_ns += Ns(t);
+                }
                 if (queue_.empty()) break;
                 b = queue_.front();
                 queue_.pop_front();
@@ -493,6 +537,30 @@ private:
             case Op::Gamma: inner_->SetGamma(data); break;
             case Op::ClearReport: inner_->ClearReport(); break;
             case Op::GetReport: inner_->GetReport(c.a); break;
+            case Op::Far: {
+                far_city::View v;
+                std::memcpy(&v, data, sizeof v);
+                inner_->FarCity(state_, v);
+                break;
+            }
+            case Op::Sea: {
+                sea::View v;
+                std::memcpy(&v, data, sizeof v);
+                inner_->Sea(state_, v);
+                break;
+            }
+            case Op::Fire: {
+                night_fire::View v;
+                std::memcpy(&v, data, sizeof v);
+                inner_->Fire(state_, v);
+                break;
+            }
+            case Op::Rooms: {
+                rooms::View v;
+                std::memcpy(&v, data, sizeof v);
+                inner_->Rooms(state_, v);
+                break;
+            }
             case Op::Interval: inner_->SetSwapInterval(c.a); break;
         }
     }

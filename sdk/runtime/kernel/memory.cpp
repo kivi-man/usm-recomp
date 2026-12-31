@@ -410,10 +410,27 @@ uint32_t AllocContiguous(uint32_t size, uint32_t lowest, uint32_t highest, uint3
     return a;
 }
 
+static std::vector<uint16_t> g_contig_protect(kPhysicalSize / kPage, 0);  // 0: PAGE_READWRITE
+
+void SetContiguousProtect(uint32_t va, uint32_t size, uint32_t protect) {
+    if (!size || !InPhysical(va)) return;
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    const uint32_t pa = va & (kPhysicalSize - 1);
+    const uint32_t end = std::min<uint32_t>((pa + size + kPage - 1) / kPage, kPhysicalSize / kPage);
+    for (uint32_t p = pa / kPage; p < end; p++) g_contig_protect[p] = uint16_t(protect);
+}
+
+uint32_t ContiguousProtect(uint32_t va) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    const uint16_t p = g_contig_protect[(va & (kPhysicalSize - 1)) / kPage];
+    return p ? p : 4;
+}
+
 void FreeContiguous(uint32_t va) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     uint32_t size;
     if (g_contig.Free(va, &size)) {
+        SetContiguousProtect(va, size, 0);
         Decommit(va, size);
         return;
     }

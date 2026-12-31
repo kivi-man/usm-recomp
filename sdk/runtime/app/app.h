@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
@@ -23,6 +24,10 @@ enum KeyAction : uint32_t {
     kKeyStart, kKeyBack,
     kKeyDUp, kKeyDDown, kKeyDLeft, kKeyDRight,             // d-pad
     kKeyLThumb, kKeyRThumb,                                // stick clicks
+    kKeyGoals,                                             // no controller part: input::TakeGoalsKey
+    kKeyRope, kKeyReelIn, kKeyReelOut,                     // the web rope, no controller part: input::TakeRope
+    kKeyMask,                                              // the mask off and on, with the black button: input::TakeMaskKey
+    kKeyRecord, kKeyMicrophone,                            // no controller part: app/recorder.cpp reads them
     kKeyCount
 };
 struct KeyInfo {
@@ -43,12 +48,15 @@ uint32_t ParseKey(const std::string& name);  // KeyName's inverse, 0 if unknown
 // how the game's 2D (HUD, menus, text) is laid out on a 16:9 output
 enum class UiLayout : uint32_t { Wide, Centered, Stretched };
 
+constexpr uint32_t kMostFrames = 240;  // a second, with no limit set: shorter steps than the game's sums were made for
+
 struct Settings {
     DisplayMode display_mode = DisplayMode::Borderless;
     uint32_t width = 0, height = 0;  // 0 is the desktop mode
     uint32_t render_percent = 100;   // of the output height
-    uint32_t fps_cap = 30;           // only kept in settings.toml: frames are paced to the game's 30 (app::Pace)
+    uint32_t frame_rate = 30;        // pictures a second in play, 0 as many as there can be (app::Pace); 30 is the console's
     bool vsync = true;
+    uint32_t performance_display = 0;  // app/perf.h: 0 off, 1 small, 2 detailed
     uint32_t aniso = 0;              // 0 as the game asks
     std::string join_ip;                   // co-op: a host past the LAN the system link search also asks
     bool keyboard_mouse = true;      // keyboard and mouse drive controller 1 while the game window has the focus
@@ -59,8 +67,24 @@ struct Settings {
     uint32_t volume = 100;           // percent, the whole output
     bool mute_in_background = false;  // no sound while another window is in front
     uint32_t menu_language = 0;      // the settings menu's own text: 0 English, 1 Turkish
-    uint32_t language = 0;           // XC_LANGUAGE (1 English, 3 German, 4 French, 5 Spanish, 6 Italian), 0 English; at launch
+    uint32_t language = 0;           // XC_LANGUAGE (1 English, 3 German, 4 French, 5 Spanish, 6 Italian), 0 English, at launch; kTurkish
+    bool subtitles = true;           // the words of what is said, from assets/subtitles.tsv (src/retail/subtitles.cpp)
     UiLayout ui_layout = UiLayout::Wide;
+    bool ui_4k = true;               // the upscaled interface pictures of assets/ui_4k, when there (gpu/ui_pack.h)
+    bool far_city = true;            // the real buildings of the whole city from assets/city_far.bin, not the game's boxes
+    bool new_water = true;           // our own sea with waves and contour lines (gpu/sea.h), not the game's
+    bool films_hd = true;            // the upscaled films of assets/films_hd (app/films_hd.h)
+    bool tex_2k = true;              // the upscaled textures of assets/tex_2k, the same way
+    bool suit_damage = true;         // the suit tears as Spider-Man is hurt (gpu/suit_damage.h)
+    std::string painted_suit;        // the suit from assets/suits worn on the game's model (gpu/painted_suit.h), empty for none
+    bool pom = true;                 // depth in walls and paving from the height maps of assets/tex_pom
+    // video recording (app/recorder.h)
+    uint32_t rec_quality = 2;        // recorder::Quality: 1080p at 30, 1080p at 60, the screen's size, the best there is
+    uint32_t rec_bigger = 0;         // drawn and recorded at 1 one and a half times, 2 twice the screen's width and height
+    bool rec_mic = false;
+    std::string rec_mic_device, rec_mic_name;  // empty for Windows' own choice; the name to show while it is unplugged
+    uint32_t rec_mic_volume = 100;   // percent
+    std::string rec_folder;          // empty: the player's Videos folder
 };
 
 Settings& Get();
@@ -119,6 +143,7 @@ struct Option {  // a setting in the settings file, flag or value
 struct BitmapFont {
     int cell = 0, ascent = 0;  // line height and baseline, atlas pixels
     int width = 0, height = 0;
+    int fine = 1;              // atlas pixels to one of the game's own: every number here is in atlas pixels
     std::vector<uint32_t> rgba;  // width x height, ABGR in memory (R first)
     struct Glyph {
         uint32_t ch;  // Unicode; a game's button pictures are at 0xE000 + the code the game writes them with
@@ -159,17 +184,35 @@ struct GameInfo {
 extern const GameInfo kGame;
 
 // sleeps out the rest of the frame for the fps cap
+inline std::atomic<uint32_t> g_rate_held{0};    // a recording's frame rate instead of the setting's; 0 none
+inline std::atomic<bool> g_paced{false};  // Pace was here since the game's loop last looked: that turn of it had its wait
+inline std::atomic<bool> g_game_frame{false};  // the picture to come is one of the game's own loop, which measures its time
 void Pace();
+inline std::atomic<uint64_t> g_idle_ns{0};  // the game's thread asleep in its own frame limiter (src/retail/frame_wait.cpp)
 
 // the settings menu (menu.cpp): F1, or Back and Start together on a controller; the game gets no input while it is up
-bool MenuOpen();
+bool MenuOpen();      // or the photo mode (photo.h), which takes the controls the same way
+bool SettingsOpen();  // the settings menu itself
 void ToggleMenu();
+void StepPerformanceDisplay();  // F2: off, small, detailed
+bool KeyAwaited();    // a key binding waits for its key, or just got it: the key means nothing else
 void DrawMenu(double fps);  // render thread, inside the ImGui frame, UiLock held
+void DrawRopeHud();  // the web rope's crosshair (rope_hud.cpp), render thread, UiLock held
 void SetupMenuFonts();  // window thread, once, after ImGui::CreateContext
-// a game's own menu opens this one in place of its options page (game thread): the menu then offers a line back to
-// the game's page, which closes the menu and confirms the game's line again; the game lets that one through when
-// TakeGameOptionsPass() is true
-void OpenMenuFromGame();
-bool TakeGameOptionsPass();
+// the settings menu's pages for a game that shows them in its own menu (game thread). false: this host has none
+bool GamePages();
+constexpr uint32_t kTurkish = 100;  // Settings::language: the game in English with its texts in Turkish (texts_tr.tsv)
+enum { kPageDisplay, kPageGraphics, kPageAudio, kPageControls, kPageLanguage, kPageGame, kPageVideo };
+struct PageLine {
+    enum Kind { kHeader, kToggle, kChoice, kSlider, kKey, kAction, kNote } kind;
+    std::string label, value, help;  // UTF-8, upper case, in the menu language
+    float fill = 0;                  // a slider's position, 0..1
+    bool warn = false;               // a key bound twice
+};
+std::vector<PageLine> GamePageLines(int page, bool options);  // options: the game's own are lines there too
+void GamePageStep(int page, int line, int d);  // -1 / +1: left / right, 0: confirm
+void GamePageTick();   // each frame such a page is up: the key binding waiting for its key
+void GamePageLeave();  // the page is gone
+std::string MenuText(const char* english);  // in the menu language, upper case
 
 }  // namespace app

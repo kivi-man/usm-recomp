@@ -45,6 +45,9 @@ set(XBE_IMGUI_SOURCES
     ${imgui_SOURCE_DIR}/backends/imgui_impl_dx12.cpp)
 
 file(GLOB XBE_RUNTIME_SOURCES CONFIGURE_DEPENDS ${XBE_SDK_DIR}/runtime/*/*.cpp)
+# Zstandard's decompressor, for the texture packs (runtime/gpu/ui_pack.cpp); optimized in every configuration, as they are read in play
+list(APPEND XBE_RUNTIME_SOURCES ${XBE_SDK_DIR}/third_party/zstd/zstddeclib.c)
+set_source_files_properties(${XBE_SDK_DIR}/third_party/zstd/zstddeclib.c PROPERTIES COMPILE_OPTIONS "-O2;-w")
 # SDL's headers go to the input code alone (it is linked LINK_ONLY), so the generated sources' compile line stays the same
 set_source_files_properties(${XBE_SDK_DIR}/runtime/core/input.cpp PROPERTIES INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include")
 

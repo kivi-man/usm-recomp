@@ -17,6 +17,12 @@ bool BootLogoCall(uint32_t ret) { return ret == 0x001CAD67 || ret == 0x001CAD7F 
 
 }  // namespace
 
+void FilmBegins(const char* name, uint32_t ret);  // src/retail/cut_scene_skip.cpp
+void FilmEnds(uint8_t* base, bool skipped);
+#ifdef _WIN32
+#include "app/films_hd.h"
+#endif
+
 X86_EXTERN_FUNC(__imp__sub_001C54E0);
 X86_FUNC(sub_001C54E0) {
     if (g_skip_intro_movies && BootLogoCall(X86_MEM32(ctx.esp))) {
@@ -24,7 +30,17 @@ X86_FUNC(sub_001C54E0) {
         ctx.esp += 4;    // ret (cdecl: the caller drops the arguments)
         return;
     }
+    const uint32_t name = X86_MEM32(ctx.esp + 4);
+    const char* film = name ? reinterpret_cast<const char*>(X86_HOST(name)) : "";
+    FilmBegins(film, X86_MEM32(ctx.esp));
+#ifdef _WIN32
+    films_hd::Begin(film);
+#endif
     __imp__sub_001C54E0(ctx, base);
+#ifdef _WIN32
+    films_hd::End();
+#endif
+    FilmEnds(base, (ctx.eax & 0xFF) != 0);
 }
 
 // The title's LOADING bar (main_menu_start::Update, retail 0x001EA960, debug 0x00D26760). While the front end loads

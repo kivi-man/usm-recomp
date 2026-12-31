@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="tr"><head><meta charset="utf-8"><title>Kostüm Boyama</title><meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="/emblems/orumcek_1.svg"><link rel="stylesheet" href="style.css"></head>
+<body>
+<header>
+  <b class="logo"><img src="/emblems/orumcek_1.svg" alt=""><span data-t="title"></span></b>
+  <button id="bHome" data-t="projects"></button>
+  <input id="name" maxlength="40" spellcheck="false" data-tip="nameTip">
+  <span id="saved"></span>
+  <span class="gap"></span>
+  <button id="bUndo" data-tip="undo">↶</button><button id="bRedo" data-tip="redo">↷</button>
+  <span class="gap"></span>
+  <span class="group" id="looks"><button data-look="0" data-t="lookGame" data-tip="lookGameTip"></button><button data-look="1" data-t="lookPlain" data-tip="lookPlainTip"></button></span>
+  <span class="group" id="modes"><button data-mode="3d" data-t="mode3d"></button><button data-mode="both" data-t="modeBoth"></button><button data-mode="flat" data-t="modeFlat"></button></span>
+  <span class="gap"></span>
+  <button id="bMore">⋯</button><button id="bSave" data-t="save"></button><button id="bGame" class="main" data-t="toGame"></button>
+</header>
+<main>
+  <nav id="tools"></nav>
+  <aside id="left">
+    <section id="options"></section>
+    <section><h2 data-t="colour"></h2>
+      <div class="colours"><label data-tip="c1Tip"><input type="color" id="c1"><span data-t="c1"></span></label><button id="swap" data-tip="swapTip">⇄</button><label data-tip="c2Tip"><input type="color" id="c2"><span data-t="c2"></span></label></div>
+      <div id="palette"></div>
+      <h2 data-t="shade" class="sub"></h2><span class="group wide" id="shade"></span></section>
+    <section><h2 data-t="materials"></h2><h3 data-t="matGame"></h3><div id="matGame" class="mats"></div><h3 data-t="matOwn"></h3><div id="matOwn" class="mats"></div></section>
+    <section id="matSet"></section>
+  </aside>
+  <div id="stage"><canvas id="view"></canvas><div id="split"></div><div id="views"></div><div id="hint"></div><div id="note"></div></div>
+  <aside id="right"><section><h2 data-t="layers"></h2><div id="layers"></div><div class="row" id="layerButtons"></div></section><section id="layerSet"></section><section id="honest"></section></aside>
+</main>
+<dialog id="home"></dialog><dialog id="box"></dialog><div id="menu" hidden></div><div id="busy" hidden><i></i><span></span></div>
+<input type="file" id="file" accept="image/*" hidden>
+<script type="module" src="app.js"></script>
+</body></html>

@@ -35,6 +35,7 @@ struct Target {
     D3D12_RESOURCE_STATES fb_state = D3D12_RESOURCE_STATE_COPY_DEST;
     DXGI_FORMAT fmt = DXGI_FORMAT_B8G8R8A8_UNORM;
     float range = 1;         // colour held divided by it until the extension resolves the target
+    uint32_t z_draws = 0, z_kept = 0;  // a depth target's draws since its last clear; those in fb (the photo mode, d3d12.cpp)
     uint64_t tag = ~0ull;    // the extension's
 };
 

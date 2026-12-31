@@ -55,6 +55,10 @@ uint32_t AllocContiguous(uint32_t size, uint32_t lowest, uint32_t highest, uint3
 // the host's own contiguous buffers, above the title's 64 MB
 inline uint32_t AllocContiguousHost(uint32_t size, uint32_t align) { return AllocContiguous(size, kTitlePhysical, 0xFFFFFFFF, align); }
 void FreeContiguous(uint32_t va);
+// A contiguous block's page protection, as the title asked for it or set it since (PAGE_WRITECOMBINE 0x400, PAGE_NOCACHE
+// 0x200 with it). The memory itself stays read/write; titles ask which it is, to know which allocator a pointer is from.
+void SetContiguousProtect(uint32_t va, uint32_t size, uint32_t protect);
+uint32_t ContiguousProtect(uint32_t va);  // PAGE_READWRITE unless set
 uint32_t AllocationSize(uint32_t va);  // any allocator, 0 if unknown
 
 uint32_t AllocSystem(uint32_t size, uint32_t align = 16);

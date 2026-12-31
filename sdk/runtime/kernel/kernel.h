@@ -252,6 +252,7 @@ bool ReadGameFile(const std::string& xbox_path, std::vector<uint8_t>& out);  // 
 
 // boot
 bool Boot(std::vector<uint8_t> xbe, const std::string& xbe_name, const std::string& game_dir, const std::string& data_dir);
+inline void (*g_before_exit)() = nullptr;  // called by Shutdown
 [[noreturn]] void Shutdown(int code);
 // the executable recompiled from an Xbox image path (D:\\default.xbe), null when there is none, "" for the running
 // image itself (Relaunch then starts this executable again)

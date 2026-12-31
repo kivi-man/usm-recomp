@@ -21,6 +21,7 @@
 #include <SDL3/SDL.h>
 
 #include "app/app.h"
+#include "app/story_moments.h"
 #include "core/agent.h"
 #include "core/log.h"
 
@@ -31,6 +32,9 @@ namespace {
 // a controller takes the lowest free port when it is plugged in and keeps it until it is unplugged
 std::mutex g_lock;
 std::atomic<uint32_t> g_menu_pad[4];
+std::mutex g_free_lock;
+Free g_free[4];  // FreePad
+std::atomic<int> g_free_dx{0}, g_free_dy{0};  // TakeMouseCounts
 std::atomic<bool> g_pad_seen{false};
 std::atomic<bool> g_any_input{false};  // before the first press, a controller plugged in counts as the one in use
 std::atomic<Device> g_pad_device{Device::Xbox};  // the kind of the controller used last
@@ -93,7 +97,7 @@ void UpdatePads() {
 // over the game and kept inside its window by the window thread.
 //   W A S D left stick       Space A (jump; twice: double jump)   F B (wall grab, grab)   Q X (punch, swing boost)
 //   E Y (kick, rise on the web)  right button RT (swing)  left button LT (web attack; both: web zip)
-//   B Back (map)  Esc Start (pause)  Enter A, arrows d-pad (menus), middle button right thumb (lock-on camera)
+//   M Back (map)  Tab the city goals  Esc Start (pause)  Enter A, arrows d-pad (menus), middle button right thumb (lock-on camera)
 // These are the defaults: settings.toml's [keys] and the settings menu (F1) bind them anew (app::kKeys).
 std::atomic<int> g_mouse_dx{0}, g_mouse_dy{0};
 std::atomic<uint64_t> g_look_taken{0};  // GetTickCount64 of the last TakeMouseLook
@@ -151,6 +155,16 @@ bool Bound(app::KeyAction a) {
     return vk && Key(int(vk));
 }
 
+std::mutex g_rope_lock;
+Rope g_rope;                 // what the last poll found
+bool g_rope_key = false, g_rope_left = false, g_rope_right = false, g_rope_in = false, g_rope_out = false;  // the keyboard's part
+std::atomic<uint64_t> g_rope_asked{0};
+std::atomic<uint32_t> g_rope_blocks{0};
+bool RopeLive() { return GetTickCount64() - g_rope_asked < 250; }
+
+std::atomic<bool> g_goals_key{false};  // TakeGoalsKey
+bool g_goals_down = false;
+
 // after the settings menu closes, the keys stay off for the game until every bound key is up (the Esc or click that
 // closed the menu must not pause the game or punch)
 std::atomic<bool> g_hold_keys{false};
@@ -173,6 +187,15 @@ void ReadKeyboardMouse(Pad& p) {
         g_hold_keys = false;
     }
     using namespace app;
+    auto plain = [](KeyAction a) { const uint32_t vk = Get().keys.vk[a]; return vk && Key(int(vk)); };
+    if (RopeLive() && !g_pointer_mode) {
+        g_rope_key = plain(kKeyRope), g_rope_in = plain(kKeyReelIn), g_rope_out = plain(kKeyReelOut);
+        if (g_rope_key) {
+            const bool swap = GetSystemMetrics(SM_SWAPBUTTON);
+            g_rope_left = Key(swap ? VK_RBUTTON : VK_LBUTTON), g_rope_right = Key(swap ? VK_LBUTTON : VK_RBUTTON);
+            g_mouse_buttons_off = true;  // until they are let go
+        }
+    }
     auto stick = [](float v) { return int16_t(std::clamp(v, -1.0f, 1.0f) * 32767.0f); };
     // keys win over a pad's stick only when pressed
     int kx = Bound(kKeyRight) - Bound(kKeyLeft), ky = Bound(kKeyUp) - Bound(kKeyDown);
@@ -190,9 +213,71 @@ void ReadKeyboardMouse(Pad& p) {
     const KeyAction digital[8] = {kKeyDUp, kKeyDDown, kKeyDLeft, kKeyDRight, kKeyStart, kKeyBack, kKeyLThumb, kKeyRThumb};
     for (int i = 0; i < 8; i++)
         if (Bound(digital[i])) p.buttons |= uint16_t(1 << i);
+    const bool goals = Bound(kKeyGoals) && !Key(VK_MENU);  // not the Tab of Alt+Tab
+    if (goals && !g_goals_down) g_goals_key = true;
+    g_goals_down = goals;
+}
+
+std::atomic<uint64_t> g_mask_asked{0};
+std::atomic<int> g_mask_key{0};  // TakeMaskKey
+void ReadMask(Pad& p) {
+    static bool was = true;  // held since before it was asked: no press
+    static uint64_t since = 0;
+    if (GetTickCount64() - g_mask_asked > 250 || app::MenuOpen()) {
+        was = true, since = 0, g_mask_key = 0;
+        return;
+    }
+    const uint32_t vk = app::Get().keys.vk[app::kKeyMask];
+    const bool down = p.analog[4] > 0x40 || (KbmOn() && InFront() && !g_hold_keys && vk && Key(int(vk)));
+    if (down && !was) since = GetTickCount64();
+    if (since && down && GetTickCount64() - since > 450) g_mask_key = 2, since = 0;
+    if (since && !down) g_mask_key = 1, since = 0;
+    was = down;
+    p.analog[4] = 0;
+}
+
+// controller 1 as it goes to the game: the rope's part is read, and taken out of it
+void ReadRope(Pad& p) {
+    if (!RopeLive()) return;
+    Rope r;
+    r.held = g_rope_key, r.left = g_rope_left, r.right = g_rope_right, r.in = g_rope_in, r.out = g_rope_out;
+    if (p.buttons & 0x40) {  // left stick click, the triggers with it
+        r.held = true;
+        r.left |= p.analog[6] > 0x60, r.right |= p.analog[7] > 0x60;
+        p.buttons &= ~0x40;
+        p.analog[6] = p.analog[7] = 0;
+    } else {
+        const bool pad = !KbmOn() || g_pad_seen;  // the arrow keys are the d-pad too: not those
+        r.in |= pad && (p.buttons & 1), r.out |= pad && (p.buttons & 2);
+    }
+    if (agent::On()) {
+        r.held |= agent::Knob("ropekey") > 0, r.left |= agent::Knob("ropeleft") > 0, r.right |= agent::Knob("roperight") > 0;
+        r.in |= agent::Knob("ropereel") < 0, r.out |= agent::Knob("ropereel") > 0;
+    }
+    r.jump = p.analog[0] > 0x40, r.swing = p.analog[7] > 0x40, r.fast = p.analog[2] > 0x40 || (KbmOn() && InFront() && Key(VK_SHIFT));
+    for (int i = 0; i < 8; i++) r.act |= p.analog[i] > 0x40;
+    auto dead = [](int16_t v) { const float f = float(v) / 32768; return std::fabs(f) < 0.2f ? 0 : f; };
+    r.x = dead(p.lx), r.y = dead(p.ly);
+    const uint32_t blocks = g_rope_blocks;
+    if (blocks & 1) p.analog[6] = p.analog[7] = 0;
+    if (blocks & 2) {
+        for (int i = 0; i < 6; i++) p.analog[i] = 0;
+        p.lx = p.ly = 0;
+    }
+    std::lock_guard lock(g_rope_lock);
+    g_rope = r;
 }
 
 }  // namespace
+
+Rope TakeRope() {
+    if (!RopeLive()) g_rope_blocks = 0;
+    g_rope_asked = GetTickCount64();
+    std::lock_guard lock(g_rope_lock);
+    return g_rope;
+}
+
+void RopeBlocks(bool triggers, bool rest) { g_rope_blocks = uint32_t(triggers) | uint32_t(rest) << 1; }
 
 void AttachWindow(void* hwnd) {
     if (!KbmOn()) return;
@@ -206,14 +291,19 @@ void AttachWindow(void* hwnd) {
 bool TakeMouseLook(float& dx, float& dy) {
     dx = dy = 0;
     uint64_t now = GetTickCount64(), last = g_look_taken.exchange(now);
-    if (agent::On()) return agent::MouseLook(dx, dy) && now - last <= 250;  // the "mouse" command
+    const app::Settings& st = app::Get();
+    const float flip_x = st.invert_mouse_x ? -1.0f : 1.0f, flip_y = st.invert_mouse_y ? -1.0f : 1.0f;
+    if (agent::On()) {  // the "mouse" command
+        const bool moved = agent::MouseLook(dx, dy);
+        dx *= flip_x, dy *= flip_y;
+        return moved && now - last <= 250;
+    }
     if (!KbmOn() || !g_window) return false;
     int x = g_mouse_dx.exchange(0), y = g_mouse_dy.exchange(0);
     if (now - last > 250 || !InFront() || app::MenuOpen()) return false;  // counts from before the camera read them: no jump
-    const app::Settings& st = app::Get();
     float k = float(st.mouse_sensitivity) / 100.0f;
-    dx = float(x) * k * (st.invert_mouse_x ? -1.0f : 1.0f);
-    dy = float(y) * k * (st.invert_mouse_y ? -1.0f : 1.0f);
+    dx = float(x) * k * flip_x;
+    dy = float(y) * k * flip_y;
     return x || y;
 }
 
@@ -264,6 +354,8 @@ bool WindowMessage(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t
                 GetForegroundWindow() == g_window) {
                 g_mouse_dx += ri.data.mouse.lLastX;
                 g_mouse_dy += ri.data.mouse.lLastY;
+                g_free_dx += ri.data.mouse.lLastX;
+                g_free_dy += ri.data.mouse.lLastY;
             }
             return false;  // DefWindowProc cleans up after WM_INPUT
         }
@@ -368,6 +460,18 @@ Pad Poll(int port) {
     agent::Pad(port, p);  // agent mode's presses: the menu's too
     {  // the menu's view of this controller, the sticks as the d-pad
         uint32_t m = p.buttons & 0x3F;
+        {
+            Free f;
+            f.buttons = p.buttons & 0xFF;
+            for (int i = 0; i < 8; i++)
+                if (p.analog[i] > 0x40) f.buttons |= kMenuA << i;
+            auto dead = [](float v, float d) { return std::fabs(v) < d ? 0 : (v - std::copysign(d, v)) / (1 - d); };
+            f.lx = dead(float(p.lx) / 32768, 0.18f), f.ly = dead(float(p.ly) / 32768, 0.18f);
+            f.rx = dead(float(p.rx) / 32768, 0.18f), f.ry = dead(float(p.ry) / 32768, 0.18f);
+            f.lt = dead(float(p.analog[6]) / 255, 0.08f), f.rt = dead(float(p.analog[7]) / 255, 0.08f);
+            std::lock_guard lock(g_free_lock);
+            g_free[port & 3] = f;
+        }
         if (p.ly > 16000) m |= kMenuUp;
         if (p.ly < -16000) m |= kMenuDown;
         if (p.lx < -16000) m |= kMenuLeft;
@@ -378,11 +482,13 @@ Pad Poll(int port) {
         if (m) g_pad_device = kind, g_pad_seen = true, g_any_input = true;
         if (m && g_pointer_shown.exchange(false) && g_window) PostMessageW(g_window, kCursorMsg, 0, 0);
     }
+    if (port == 0) g_rope_key = g_rope_left = g_rope_right = g_rope_in = g_rope_out = false;
     if (port == 0 && KbmOn()) {
         std::lock_guard lock(g_lock);
         p.connected = true;  // the keyboard is controller 1 even with no pad plugged in
         ReadKeyboardMouse(p);
     }
+    if (port == 0) ReadMask(p), ReadRope(p);
     // the menu has the controls: the game sees its controllers idle, and after it closes until every button is up
     static std::atomic<uint32_t> pad_hold{0};
     uint32_t bit = 1u << (port & 3);
@@ -413,6 +519,7 @@ Pad Poll(int port) {
             }
         }
     }
+    if (app::moments::TakesPad(port, p) && port == 0) g_rope_key = g_rope_left = g_rope_right = g_rope_in = g_rope_out = false;
     if (app::kGame.pad) app::kGame.pad(port, p);
     return p;
 }
@@ -423,11 +530,28 @@ uint32_t MenuButtons() {
     return m;
 }
 
+Free FreePad() {
+    std::lock_guard lock(g_free_lock);
+    Free out;
+    auto more = [](float& a, float b) { if (std::fabs(b) > std::fabs(a)) a = b; };
+    for (const Free& f : g_free) {
+        out.buttons |= f.buttons;
+        more(out.lx, f.lx), more(out.ly, f.ly), more(out.rx, f.rx), more(out.ry, f.ry), more(out.lt, f.lt), more(out.rt, f.rt);
+    }
+    return out;
+}
+
+void TakeMouseCounts(float& dx, float& dy) {
+    if (agent::On()) {
+        agent::MouseLook(dx, dy);
+        return;
+    }
+    dx = float(g_free_dx.exchange(0)), dy = float(g_free_dy.exchange(0));
+}
+
 bool PadSeen() { return g_pad_seen.load(); }
 
 Device ActiveDevice() { return KbmOn() && !g_pad_seen ? Device::Keyboard : g_pad_device.load(); }
-
-void PressConfirm() { InjectPress(kMenuA); }
 
 void InjectPress(uint32_t menu_bits) {
     std::lock_guard lock(g_lock);
@@ -437,6 +561,15 @@ void InjectPress(uint32_t menu_bits) {
 bool InjectBusy() {
     std::lock_guard lock(g_lock);
     return !g_inject.empty();
+}
+
+bool TakeGoalsKey() { return agent::On() ? agent::GoalsKey() : g_goals_key.exchange(false); }
+
+int TakeMaskKey() {
+    g_mask_asked = GetTickCount64();
+    if (static double pressed = 0; agent::On() && agent::Knob("maskkey") != pressed) return pressed = agent::Knob("maskkey"), 1;
+    if (static double pressed = 0; agent::On() && agent::Knob("clothkey") != pressed) return pressed = agent::Knob("clothkey"), 2;
+    return g_mask_key.exchange(0);
 }
 
 Pointer TakePointer() {

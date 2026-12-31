@@ -223,6 +223,7 @@ void Relaunch(const char* exe) {
 }
 
 void Shutdown(int code) {
+    if (auto f = std::exchange(g_before_exit, nullptr)) f();
     LOGR("Exit (%d)", code);
     logx::Flush();
     std::_Exit(code);

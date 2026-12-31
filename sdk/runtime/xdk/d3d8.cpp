@@ -323,6 +323,38 @@ void VerticalBlank(X86Context& ctx) {
 gpu::State& State() { return g_state; }
 std::recursive_mutex& Lock() { return g_lock; }
 
+void FarCity(const gpu::far_city::View& v) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (!g_backend) return;
+    Walk(Dev(kDevPush));
+    SyncDeferred();
+    g_backend->FarCity(g_state, v);
+}
+
+void Sea(const gpu::sea::View& v) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (!g_backend) return;
+    Walk(Dev(kDevPush));
+    SyncDeferred();
+    g_backend->Sea(g_state, v);
+}
+
+void Fire(const gpu::night_fire::View& v) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (!g_backend) return;
+    Walk(Dev(kDevPush));
+    SyncDeferred();
+    g_backend->Fire(g_state, v);
+}
+
+void Rooms(const gpu::rooms::View& v) {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (!g_backend) return;
+    Walk(Dev(kDevPush));
+    SyncDeferred();
+    g_backend->Rooms(g_state, v);
+}
+
 }  // namespace d3d
 
 using namespace d3d;
@@ -513,6 +545,12 @@ HLE_STDCALL(D3D_KickOffAndWaitForIdle, 0) {
     return 0;
 }
 HLE_FASTCALL(CDevice_KickOff, 0) { return 0; }
+// Until all draws given so far have read their memory. For titles whose D3DDevice_BlockUntilIdle is their own code
+// (it polls the fence through D3D_BlockOnTime, which has nothing to wait for here).
+void D3DWaitForDraws() {
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    if (g_backend) g_backend->WaitFence(g_backend->Fence());
+}
 
 HLE_STDCALL(D3DDevice_MakeSpace, 0) {
     LOG_FIRST(16, "d3d: MakeSpace from %08X, some caller still pushes hardware commands", R32(ctx.esp));

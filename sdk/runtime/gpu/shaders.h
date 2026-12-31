@@ -18,6 +18,7 @@ struct TexInfo {
 };
 enum : uint8_t {
     kTexWide = 4,    // an upscaled target shrunk by the pass: each tap averaged over console texels
+    kTexHeight = 16, // a height map at t4 stands for the surface's depth (parallax occlusion mapping)
     kTexTarget = 8,  // a render target, read where the console's pixel offset puts it (DrawConstants::rtshift)
 };
 
@@ -45,6 +46,9 @@ PixelKey MakePixelKey(const State& s, const TexInfo tex[4]);
 std::string VertexProgramHlsl(const std::vector<uint32_t>& program, uint16_t regs, uint64_t decode = 0);
 // the program reads c-37, the viewport offset that carries the XDK's half pixel screen space offset
 bool ReadsViewportOffset(const std::vector<uint32_t>& program);
+// the constants (hardware numbers) whose products with the position are the program's clip x, y and w; false when it
+// makes them some other way
+bool PositionRows(const std::string& vertex_hlsl, int rows[3]);
 // fixed function vertex state a shader is built for
 struct FixedKey {
     uint32_t light = 0;    // bit 0 lighting, 1 specular, 2 local viewer, 3 normalize, then D3DMCS 2 bits each from bit 8:
@@ -100,6 +104,10 @@ struct DrawConstants {
     float amb[4];        // D3DRS_AMBIENT
     float lt[8][7][4];   // per light: diffuse, specular, ambient, position range, direction falloff, attenuation, cos theta/2 phi/2
     float rtshift[4];    // per kTexTarget stage: host pixels its reads move along x and y, negative up and left
+    // kTexHeight: console pixels to view space at depth 1 (scale xy, then offset); depth of the map in tile widths, the
+    // relief's light, target pixels to console pixels
+    float pomview[4];
+    float pomset[4];
 };
 
 }  // namespace gpu

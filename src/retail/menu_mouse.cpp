@@ -42,6 +42,8 @@
 #include "core/log.h"
 #include "cpu/x86_ops.h"
 
+bool TitleSoon();  // options_page.cpp: COMING SOON is up on the title
+
 namespace {
 
 struct Str {
@@ -287,9 +289,43 @@ const char* ButtonName(uint32_t b) {
     }
 }
 
-void Press(uint32_t b, const char* why) {
-    input::InjectPress(b);
-    if (MmLog()) agent::Out("mm: press %s (%s)", ButtonName(b), why);
+// Presses go straight to the game's menu system in the same frame (the hook of FEMenuSystem::UpdateButtonPresses at the
+// end of this file). Through the controller each took 0.1 s and more, down and up again. Where no such system runs (the
+// press start screen, some dialogs) and for its other buttons they still go through the controller.
+bool g_system = false, g_system_ran = false;  // one ran in the last frame, in this one
+std::vector<uint32_t> g_direct;
+uint32_t SystemButton(uint32_t b) {  // FEMenuSystem's number of the button
+    switch (b) {
+        case input::kMenuStart: return 2;
+        case input::kMenuUp: return 4;
+        case input::kMenuDown: return 8;
+        case input::kMenuLeft: return 0x10;
+        case input::kMenuRight: return 0x20;
+        case input::kMenuA: return 0x40;
+        case input::kMenuB: return 0x80;
+        default: return 0;
+    }
+}
+
+void Press(uint32_t b, const char* why, int times = 1) {
+    const bool direct = g_system && SystemButton(b) && !(agent::On() && agent::Knob("mminject") > 0);
+    if (direct) g_direct.insert(g_direct.end(), size_t(times), b);
+    else input::InjectPress(b);
+    if (MmLog()) agent::Out("mm: press %s x%d (%s)", ButtonName(b), direct ? times : 1, why);
+}
+
+// how many lines up or down t is from the highlight
+int Steps(const Screen& sc, const Unit& t) {
+    const Unit* near = nullptr;
+    for (const Unit& u : sc.units)
+        if (u.kind == Kind::Hi && (!near || std::fabs(u.cy() - t.cy()) < std::fabs(near->cy() - t.cy()))) near = &u;
+    if (!near || near->row == t.row) return 1;
+    std::vector<int> rows;
+    for (const Unit& u : sc.units)
+        if (u.kind == Kind::Normal && !u.pick && (u.row - near->row) * (u.row - t.row) <= 0 && u.row != near->row &&
+            std::find(rows.begin(), rows.end(), u.row) == rows.end())
+            rows.push_back(u.row);
+    return std::clamp(int(rows.size()), 1, 12);
 }
 
 // the walk toward a line
@@ -343,7 +379,8 @@ void StepWalk(const Screen& sc) {
         return Stop("there");
     }
     if (++g_walk.presses > 24) return Stop("too many presses");
-    Press(b, "toward the line");
+    // all the way at once, and one at a time from there should the menu have gone another way
+    Press(b, "toward the line", g_walk.presses == 1 ? Steps(sc, *t) : 1);
     g_walk.waiting = true;
     g_walk.wait_frames = 0;
     g_walk.before = sig;
@@ -403,6 +440,7 @@ double Now() {
 
 }  // namespace
 
+
 // src/retail/wide_ui.cpp calls these
 void MenuMouseString(uint8_t* base, uint32_t font, uint32_t text, float x, float y, float w, float h, uint32_t colour,
                      float scale) {
@@ -412,6 +450,10 @@ void MenuMouseString(uint8_t* base, uint32_t font, uint32_t text, float x, float
         uint8_t c = X86_MEM8(text + i);
         if (!c) break;
         s.text += c >= ' ' && c < 0x7F ? char(c) : '.';
+    }
+    if (agent::On() && KindOf(colour) == Kind::Hi && s.text.size() > 2) {  // knob "lag"
+        static uint32_t was = 0;
+        if (was != text) was = text, agent::LagChanged();
     }
     g_cur.push_back(std::move(s));
 }
@@ -426,6 +468,10 @@ void MenuMouseFrame(uint8_t* base, bool in_play) {
     g_quads.swap(g_quads_cur);
     g_quads_cur.clear();
     g_title = g_title_next;
+    g_system = g_system_ran;
+    g_system_ran = false;
+    for (uint32_t b : g_direct) input::InjectPress(b);  // nothing took them
+    g_direct.clear();
     g_title_next = false;
     double d = agent::Knob("mmdump");
     if (d != g_dumped) {
@@ -506,6 +552,8 @@ void MenuMouseFrame(uint8_t* base, bool in_play) {
                 Press(input::kMenuStart, "the title clicked");
             } else if (icon >= 0) {
                 unlock_to(icon, input::kMenuA);
+            } else if (TitleSoon()) {
+                Press(input::kMenuB, "beside COMING SOON");
             }
         }
     }
@@ -544,3 +592,49 @@ void MenuMouseFrame(uint8_t* base, bool in_play) {
 // main_menu_start::Update (0x001EA960, debug 0x00D26760) ran: the press start screen. Called from its hook in
 // src/retail/intro.cpp.
 void MenuMouseTitle() { g_title_next = true; }
+
+// FEMenuSystem::UpdateButtonPresses: one press or one release of a controller a frame, handed to the menu by vtable
+// +0x34 (button, controller) and +0x38; +0x18: the buttons down, 16 bits a controller
+bool g_menu_quiet = false;
+X86_EXTERN_FUNC(__imp__sub_001C4540);
+X86_FUNC(sub_001C4540) {
+    const uint32_t self = ctx.ecx;
+    const X86Context kept = ctx;
+    // a release did nothing but take the frame of the press after it
+    for (int i = 0; i < 8; i++) {
+        uint32_t was[4], now[4];
+        for (uint32_t k = 0; k < 4; k++) was[k] = X86_MEM32(self + 0x18 + k * 4);
+        ctx = kept;
+        __imp__sub_001C4540(ctx, base);
+        bool released = false;
+        for (uint32_t k = 0; k < 4; k++) now[k] = X86_MEM32(self + 0x18 + k * 4), released = released || (was[k] & ~now[k]);
+        if (!released) break;
+    }
+    g_system_ran = true;
+    if (g_direct.empty()) return;
+    std::vector<uint32_t> presses;
+    presses.swap(g_direct);
+    const X86Context after = ctx;
+    for (size_t i = 0; i < presses.size(); i++) {
+        g_menu_quiet = i + 1 < presses.size();  // one sound for them all
+        for (uint32_t slot : {0x34u, 0x38u}) {  // down, and up: without it some menus go on as if it were held
+            ctx = kept;
+            ctx.esp = (ctx.esp - 0x100) & ~15u;
+            X86_PUSH32(X86_MEM32(X86_MEM32(0x00518128) + 0x5C) - 1000000);  // the controller in charge
+            X86_PUSH32(SystemButton(presses[i]));
+            X86_PUSH32(0);
+            ctx.ecx = self;
+            x86_icall(ctx, base, X86_MEM32(X86_MEM32(self) + slot));
+        }
+    }
+    g_menu_quiet = false;
+    ctx = after;
+}
+
+// the menus' sound (result, name, volume, pitch): 0x001C504B is its own way out when it plays none
+X86_EXTERN_FUNC(__imp__sub_001C5030);
+X86_FUNC(sub_001C5030) {
+    if (!g_menu_quiet) return __imp__sub_001C5030(ctx, base);
+    X86_MEM32(X86_MEM32(ctx.esp + 4)) = 0;
+    ctx.esp += 4;
+}

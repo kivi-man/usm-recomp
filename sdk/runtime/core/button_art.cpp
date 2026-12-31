@@ -356,7 +356,7 @@ bool Keyboard(Canvas& c, int ch) {
         case 37: return Key(c, kKeyB);
         case 38: return Key(c, kKeyLT);
         case 39: return Key(c, kKeyWhite);
-        case 40: return Key(c, kKeyBlack);
+        case 40: return Key(c, Get().keys.vk[kKeyBlack] ? kKeyBlack : kKeyMask);  // the one place that shows it: the mask
         case 41: return Key(c, kKeyDUp);
         case 42: return Key(c, kKeyDRight);
         case 43: return Key(c, kKeyDLeft);

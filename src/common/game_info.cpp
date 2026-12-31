@@ -1,5 +1,6 @@
 #include "app/app.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -7,6 +8,9 @@
 #include <vector>
 
 #include "core/input.h"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace {
 // USM_PRESS="5:start,9.5:a,12:a" (a test aid): port 0 holds that button for a quarter second at those seconds after
@@ -58,7 +62,27 @@ void ScriptedPad(int port, input::Pad& p) {
 // played (src/retail/intro.cpp). On the console they could be skipped with A or start after half a second.
 bool g_skip_intro_movies = true;
 
+// developer_menu (off): F4 opens the Developer page in play (src/retail/developer.cpp)
+bool g_developer_menu = false;
+#ifdef _WIN32
+std::atomic<uint64_t> g_developer_key{0};  // when F4 went down, GetTickCount64; 0 once it is taken
+// not with Alt: that is WM_SYSKEYDOWN, and closes the game
+static bool GameMessage(void*, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t*) {
+    if (msg == WM_KEYDOWN && wp == VK_F4 && !(lp & 0x40000000) && !app::MenuOpen()) g_developer_key = GetTickCount64();
+    return false;
+}
+#else
+constexpr bool (*GameMessage)(void*, uint32_t, uintptr_t, intptr_t, intptr_t*) = nullptr;
+#endif
+
 bool UsmMenuSkin(app::MenuSkin& skin);  // menu_skin.cpp
+#ifdef _WIN32
+void ImportPcSaves();  // pc_saves.cpp
+void DrawPcSaves(double fps);
+#else
+constexpr void (*ImportPcSaves)() = nullptr;
+constexpr void (*DrawPcSaves)(double) = nullptr;
+#endif
 
 // what the runtime asks of the game; strings must be set, hooks may stay null
 const app::GameInfo app::kGame = {
@@ -71,14 +95,19 @@ const app::GameInfo app::kGame = {
     .missing = L"Put the game in the assets folder: default.xbe (the disc's default_final.xbe) with the disc's data folder beside it.",
     .images = {{"default.xbe", "UltimateSpiderMan"}},
     .options = {{"skip_intro_movies", &g_skip_intro_movies, nullptr, "Skip intro movies",
-                 "The Marvel, Activision and Treyarch logos are not played; PRESS START comes as soon as the title loads."}},
+                 "The Marvel, Activision and Treyarch logos are not played; PRESS START comes as soon as the title loads."},
+#ifdef _WIN32
+                {"developer_menu", &g_developer_menu, nullptr, "Developer menu (F4)",
+                 "F4 opens and closes the Developer page while you play: places, missions, invulnerability and more."},
+#endif
+    },
     .load = nullptr,
     .save = nullptr,
-    .init = nullptr,
+    .init = ImportPcSaves,
     .loaded = nullptr,
     .window = nullptr,
-    .message = nullptr,
-    .ui = nullptr,
+    .message = GameMessage,
+    .ui = DrawPcSaves,
     .pad = ScriptedPad,
     .rumble = nullptr,
     .menu_skin = UsmMenuSkin,
